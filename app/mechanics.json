@@ -1,0 +1,12 @@
+{"version": 1, "values": [
+  {"name": "format selection", "group": "download", "value": "bestaudio/best", "source": "yt_dlp/__init__.pyc constant"},
+  {"name": "audio format", "group": "conversion", "value": "mp3", "source": "options.pyc --audio-format"},
+  {"name": "mp3 encoder", "group": "conversion", "value": "libmp3lame", "source": "postprocessor/ffmpeg.pyc ACODECS"},
+  {"name": "audio quality", "group": "conversion", "value": 0, "unit": "VBR level (0 best..10 worst)", "source": "FFmpegExtractAudioPP._quality_args, ffmpeg.py line 443"},
+  {"name": "quality above 10 means bitrate", "group": "conversion", "value": true, "source": "FFmpegExtractAudioPP._quality_args (-b:a <n>k)"},
+  {"name": "yt-dlp default audio quality", "group": "conversion", "value": 5, "source": "yt_dlp/options.pyc create_parser constants (--audio-quality default '5')"},
+  {"name": "embed cover and tags", "group": "conversion", "value": true, "source": "options.pyc --embed-thumbnail/--embed-metadata"},
+  {"name": "file name template", "group": "output", "value": "%(title)s.%(ext)s", "estimated": true},
+  {"name": "parallel downloads", "group": "app", "value": 2, "estimated": true},
+  {"name": "engine version", "group": "engine", "value": "2026.08.19", "source": "yt_dlp/version.pyc"}
+]}

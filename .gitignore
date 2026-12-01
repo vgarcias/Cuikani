@@ -1,0 +1,19 @@
+# Rust build output
+/app/target/
+
+# Audio descargado / pruebas
+*.mp3
+*.m4a
+*.webm
+
+# Espacio de trabajo local (investigación, logs, herramientas)
+/build-activity.log
+/usage.json
+/feed.json
+/craft.json
+/inbox/
+/pinned/
+/checks/
+/capture/
+/reference/
+/investigation.cany/
