@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Cuikani
+GenericName=Descargador de música MP3
+Comment=Descarga el audio de YouTube en MP3 con la mejor calidad
+Exec=cuikani
+Terminal=false
+Categories=AudioVideo;Audio;Network;

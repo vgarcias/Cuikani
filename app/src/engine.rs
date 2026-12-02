@@ -38,13 +38,34 @@ pub struct Tools {
     pub deno: Option<PathBuf>,
 }
 
-fn exe_name(base: &str) -> String {
-    if cfg!(windows) { format!("{base}.exe") } else { base.to_string() }
+/// File name of a program: `name.exe` on Windows, `name` elsewhere.
+pub const fn exe_name(base: &'static str) -> &'static str {
+    // Only the engines' names are ever asked for.
+    #[cfg(windows)]
+    {
+        match base.as_bytes() {
+            b"yt-dlp" => "yt-dlp.exe",
+            b"ffmpeg" => "ffmpeg.exe",
+            b"ffprobe" => "ffprobe.exe",
+            b"deno" => "deno.exe",
+            _ => panic!("unknown program"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        base
+    }
 }
 
-/// Where Cuikani keeps the engines it downloads itself (per user, not shared).
+/// Where Cuikani keeps the engines it downloads itself (per user, not shared):
+/// `%LOCALAPPDATA%\Cuikani\bin`, `~/Library/Application Support/Cuikani/bin`
+/// or `~/.local/share/Cuikani/bin`.
 pub fn managed_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Cuikani").join("bin"))
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = dirs::data_local_dir();
+    base.map(|d| d.join("Cuikani").join("bin"))
 }
 
 /// Folders to look in for yt-dlp and ffmpeg, best first.
@@ -69,6 +90,9 @@ fn candidate_dirs(preferred: Option<&Path>) -> Vec<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));
     }
+    // Apps opened from Finder get a short PATH without Homebrew's folders.
+    #[cfg(target_os = "macos")]
+    dirs.extend([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
     dirs
 }
 

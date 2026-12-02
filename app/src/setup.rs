@@ -1,7 +1,8 @@
-//! Gets the engines ready at start-up: downloads yt-dlp, ffmpeg and deno into the app's
-//! own folder (%LOCALAPPDATA%\Cuikani\bin) when they are missing, and keeps them up to
-//! date: yt-dlp on every start (`-U`), and the ffmpeg and deno copies Cuikani installed
-//! when a newer build is published (looked for every 30 and 7 days).
+//! Gets the engines ready at start-up: downloads yt-dlp, deno and (on Windows) ffmpeg
+//! into the app's own folder (see `engine::managed_dir`) when they are missing, and keeps
+//! them up to date: yt-dlp on every start (`-U`), and the ffmpeg and deno copies Cuikani
+//! installed when a newer build is published (looked for every 30 and 7 days).
+//! On macOS and Linux ffmpeg comes from the system (Homebrew, apt…).
 //! Every download is checked against the SHA-256 GitHub publishes for that release
 //! before it is used; a file that does not match is thrown away.
 
@@ -13,7 +14,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const YTDLP_RELEASE: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+#[cfg(windows)]
 const YTDLP_ASSET: &str = "yt-dlp.exe";
+#[cfg(target_os = "macos")]
+const YTDLP_ASSET: &str = "yt-dlp_macos";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const YTDLP_ASSET: &str = "yt-dlp_linux_aarch64";
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const YTDLP_ASSET: &str = "yt-dlp_linux";
 const YTDLP_SUMS: &str = "SHA2-256SUMS";
 /// FFmpeg built by the yt-dlp team for yt-dlp ("shared": smaller download, exe + DLLs).
 const FFMPEG_RELEASE: &str = "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/tags/latest";
@@ -21,8 +29,34 @@ const FFMPEG_ASSET: &str = "ffmpeg-master-latest-win64-gpl-shared.zip";
 const FFMPEG_SUMS: &str = "checksums.sha256";
 /// Deno: the JavaScript runtime yt-dlp uses for YouTube's player code.
 const DENO_RELEASE: &str = "https://api.github.com/repos/denoland/deno/releases/latest";
-const DENO_ASSET: &str = "deno-x86_64-pc-windows-msvc.zip";
-const DENO_SUMS: &str = "deno-x86_64-pc-windows-msvc.zip.sha256sum";
+macro_rules! deno_for {
+    ($name:literal) => {
+        const DENO_ASSET: &str = concat!("deno-", $name, ".zip");
+        const DENO_SUMS: &str = concat!("deno-", $name, ".zip.sha256sum");
+    };
+}
+#[cfg(all(windows, target_arch = "aarch64"))]
+deno_for!("aarch64-pc-windows-msvc");
+#[cfg(all(windows, not(target_arch = "aarch64")))]
+deno_for!("x86_64-pc-windows-msvc");
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+deno_for!("aarch64-apple-darwin");
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+deno_for!("x86_64-apple-darwin");
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+deno_for!("aarch64-unknown-linux-gnu");
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+deno_for!("x86_64-unknown-linux-gnu");
+
+/// Lets the owner run a downloaded program (macOS/Linux); nothing to do on Windows.
+fn make_runnable(_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(_path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Default)]
 pub struct Status {
@@ -70,13 +104,18 @@ pub fn run(preferred: Option<PathBuf>, st: Shared, repaint: impl Fn()) {
                 Err(e) => problems.push(format!("No se pudo descargar yt-dlp: {e}")),
             }
         }
-        (None, None) => problems.push("No se encontró la carpeta LOCALAPPDATA".into()),
+        (None, None) => problems.push("No se encontró la carpeta de datos del usuario".into()),
     }
 
     if let Some(m) = &dir {
         clean_leftovers(m);
         let now = now_secs();
-        for (e, found) in [(&FFMPEG, tools.ffmpeg.as_deref()), (&DENO, tools.deno.as_deref())] {
+        let mut engines = vec![(&DENO, tools.deno.as_deref())];
+        // Only Windows gets ffmpeg from here; elsewhere it comes from the system.
+        if cfg!(windows) {
+            engines.insert(0, (&FFMPEG, tools.ffmpeg.as_deref()));
+        }
+        for (e, found) in engines {
             let last = read_marker(&m.join(e.sub)).1;
             let Some(action) = plan(found, &m.join(e.sub).join(e.main), last, now, e.check_every_days) else { continue };
             let add = |note: &mut Option<String>, msg: String| {
@@ -209,10 +248,10 @@ fn install_ytdlp(dir: &Path, st: &Shared, repaint: &dyn Fn()) -> Result<(), Stri
     set(st, repaint, |s| s.message = "Buscando yt-dlp…".into());
     let (url, sha) = asset(YTDLP_RELEASE, YTDLP_ASSET, YTDLP_SUMS)?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let target = dir.join(YTDLP_ASSET);
+    let target = dir.join(engine::exe_name("yt-dlp"));
     let tmp = part(&target);
     download(&url, &tmp, &sha, "Descargando yt-dlp", st, repaint)?;
-    std::fs::rename(&tmp, &target).map_err(|e| {
+    make_runnable(&tmp).and_then(|_| std::fs::rename(&tmp, &target)).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
     })
@@ -228,7 +267,7 @@ fn ffmpeg_wanted(p: &Path) -> bool {
 /// The deno zip holds just `deno.exe` at its root.
 fn deno_wanted(p: &Path) -> bool {
     p.parent().is_some_and(|d| d.as_os_str().is_empty())
-        && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("deno.exe"))
+        && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(engine::exe_name("deno")))
 }
 
 /// One engine shipped as a zip on GitHub.
@@ -268,7 +307,7 @@ const DENO: ZipEngine = ZipEngine {
     asset: DENO_ASSET,
     sums: DENO_SUMS,
     wanted: deno_wanted,
-    main: "deno.exe",
+    main: engine::exe_name("deno"),
     sub: "deno",
     check_every_days: 7,
     optional: true,
@@ -411,7 +450,9 @@ fn extract(zip_path: &Path, dir: &Path, e: &ZipEngine) -> Result<(), String> {
         let copy = (|| -> std::io::Result<()> {
             let mut out = std::fs::File::create(dir.join(&name))?;
             std::io::copy(&mut entry, &mut out)?;
-            out.flush()
+            out.flush()?;
+            drop(out);
+            make_runnable(&dir.join(&name))
         })();
         copy.map_err(|err| format!("{name}: {err}"))?;
     }
@@ -435,12 +476,14 @@ mod tests {
         let w = |s: &str| ffmpeg_wanted(Path::new(s));
         assert!(w("ff-win64/bin/ffmpeg.exe") && w("ff-win64/bin/FFPROBE.EXE") && w("ff-win64/bin/avcodec-62.dll"));
         assert!(!w("ff-win64/bin/ffplay.exe") && !w("ff-win64/doc/readme.txt") && !w("ff-win64/lib/x.dll"));
-        assert!(deno_wanted(Path::new("deno.exe")));
-        assert!(!deno_wanted(Path::new("sub/deno.exe")) && !deno_wanted(Path::new("other.exe")));
+        let deno = engine::exe_name("deno");
+        assert!(deno_wanted(Path::new(deno)));
+        assert!(!deno_wanted(&Path::new("sub").join(deno)) && !deno_wanted(Path::new("other.exe")));
     }
 
     /// Real downloads into a throw-away LOCALAPPDATA:
     /// `CUIKANI_TEST_HOME=<dir> cargo test -- --ignored live_setup` (needs internet, ~115 MB).
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn live_setup() {

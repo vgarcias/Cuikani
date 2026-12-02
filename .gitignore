@@ -1,6 +1,10 @@
 # Rust build output
 /app/target/
 
+# Packaging output
+/dist/
+/build/
+
 # Audio descargado / pruebas
 *.mp3
 *.m4a

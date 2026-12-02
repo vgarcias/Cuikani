@@ -1,0 +1,170 @@
+# Compila Cuikani para Windows (instalador y portable), macOS y Linux.
+# - En cada push a main y en cada pull request: tests + paquetes como artefactos.
+# - Al subir una etiqueta vX.Y.Z (igual a la versión de app/Cargo.toml): además
+#   publica un release en GitHub con todos los paquetes y sus sumas SHA-256.
+
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows, os: windows-latest }
+          - { name: macos, os: macos-latest }
+          # Older Ubuntu = older glibc, so the binary runs on more distributions.
+          - { name: linux, os: ubuntu-22.04 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Linux build libraries
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          if [ "${{ matrix.name }}" = macos ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          fi
+
+      - name: Version
+        run: |
+          VERSION=$(grep -m1 '^version' app/Cargo.toml | cut -d'"' -f2)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+            echo "::error::La etiqueta $GITHUB_REF_NAME no coincide con la versión v$VERSION de app/Cargo.toml"
+            exit 1
+          fi
+
+      - name: Tests
+        working-directory: app
+        run: cargo test --locked
+
+      - name: Windows — portable and installer
+        if: matrix.name == 'windows'
+        run: |
+          (cd app && cargo build --release --locked)
+          mkdir -p dist
+          cp app/target/release/cuikani.exe dist/Cuikani-windows-x64-portable.exe
+          ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          if [ ! -f "$ISCC" ]; then
+            choco install innosetup -y --no-progress
+          fi
+          "$ISCC" "//DAppVersion=$VERSION" packaging/windows/cuikani.iss
+          ls -la dist
+
+      - name: macOS — universal app in a disk image
+        if: matrix.name == 'macos'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cd app
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          cd ..
+          APP=build/dmg/Cuikani.app
+          mkdir -p "$APP/Contents/MacOS" dist
+          lipo -create -output "$APP/Contents/MacOS/cuikani" \
+            app/target/aarch64-apple-darwin/release/cuikani \
+            app/target/x86_64-apple-darwin/release/cuikani
+          sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+          # Ad-hoc signature (no Apple Developer ID): Apple Silicon requires a signature to run.
+          codesign --force --deep --sign - "$APP"
+          ln -s /Applications build/dmg/Applications
+          cp LICENSE build/dmg/LICENSE.txt
+          hdiutil create -volname Cuikani -srcfolder build/dmg -ov -format UDZO dist/Cuikani-macos-universal.dmg
+          ls -la dist
+
+      - name: Linux — tarball
+        if: matrix.name == 'linux'
+        run: |
+          (cd app && cargo build --release --locked)
+          PKG=build/Cuikani-linux-x64
+          mkdir -p "$PKG" dist
+          install -m 755 app/target/release/cuikani "$PKG/cuikani"
+          cp packaging/linux/cuikani.desktop README.md LICENSE "$PKG/"
+          tar -C build -czf dist/Cuikani-linux-x64.tar.gz Cuikani-linux-x64
+          ls -la dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cuikani-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: cuikani-*
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum Cuikani-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<EOF
+          ## Descargas
+
+          | Sistema | Archivo |
+          |---|---|
+          | Windows 10/11 — instalador | \`Cuikani-windows-x64-setup.exe\` |
+          | Windows 10/11 — portable (sin instalar) | \`Cuikani-windows-x64-portable.exe\` |
+          | macOS 11+ (Apple Silicon e Intel) | \`Cuikani-macos-universal.dmg\` |
+          | Linux x64 | \`Cuikani-linux-x64.tar.gz\` |
+
+          Las sumas SHA-256 de cada archivo están en \`SHA256SUMS.txt\`.
+
+          Cuikani descarga y actualiza solo sus motores (yt-dlp, deno y, en Windows, ffmpeg).
+          En macOS y Linux necesita ffmpeg del sistema: \`brew install ffmpeg\` o \`sudo apt install ffmpeg\`.
+
+          Los ejecutables no están firmados con un certificado comercial: Windows SmartScreen
+          puede avisar la primera vez, y en macOS hay que abrir la app con clic derecho → Abrir
+          (o en Ajustes del Sistema → Privacidad y seguridad → «Abrir igualmente»).
+
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Cuikani ${TAG#v}" --notes-file notes.md --generate-notes --verify-tag
+          fi

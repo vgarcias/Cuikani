@@ -25,6 +25,15 @@ const OK: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
 const BAD: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
 const WARN: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
 
+/// How to get ffmpeg where Cuikani does not download it.
+const FFMPEG_HINT: &str = if cfg!(target_os = "macos") {
+    ": instálalo con «brew install ffmpeg»"
+} else if cfg!(windows) {
+    ""
+} else {
+    ": instálalo con tu gestor de paquetes (p. ej. «sudo apt install ffmpeg»)"
+};
+
 /// How many links download at the same time.
 const MAX_PARALLEL: usize = 2;
 /// Frames drawn before the picture is taken with --screenshot.
@@ -41,20 +50,21 @@ struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        let music = std::env::var_os("USERPROFILE")
-            .map(|h| PathBuf::from(h).join("Music"))
+        let music = dirs::audio_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Music")))
             .unwrap_or_else(|| PathBuf::from("."));
         Self { out_dir: music, tools_dir: None, embed_meta: true, whole_playlist: false }
     }
 }
 
+/// `%APPDATA%\Cuikani`, `~/Library/Application Support/Cuikani` or `~/.config/Cuikani`.
 fn config_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Cuikani").join("config.json"))
+    dirs::config_dir().map(|a| a.join("Cuikani").join("config.json"))
 }
 
 /// Settings saved before the app was renamed (it was called "Melodia").
 fn old_config_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Melodia").join("config.json"))
+    dirs::config_dir().map(|a| a.join("Melodia").join("config.json"))
 }
 
 fn load_config() -> Config {
@@ -316,7 +326,7 @@ impl App {
         }
         // While the engine is being prepared, links wait in the list.
         if self.engine.ytdlp.is_none() && !self.setup_running() {
-            self.input_error = Some("No se encontró yt-dlp.exe. Usa «Buscar motor…» abajo.".into());
+            self.input_error = Some("No se encontró yt-dlp. Usa «Buscar motor…» abajo.".into());
             return;
         }
         let _ = std::fs::create_dir_all(&self.cfg.out_dir);
@@ -571,8 +581,8 @@ impl App {
                     let v = self.engine.version.lock().unwrap().clone().unwrap_or_else(|| "…".into());
                     (OK, format!("Motor yt-dlp {v} · ffmpeg listo"))
                 }
-                (Some(_), None) => (WARN, "yt-dlp listo · falta ffmpeg (necesario para MP3)".to_string()),
-                (None, _) => (BAD, "No se encontró yt-dlp.exe".to_string()),
+                (Some(_), None) => (WARN, format!("yt-dlp listo · falta ffmpeg (necesario para MP3){FFMPEG_HINT}")),
+                (None, _) => (BAD, "No se encontró yt-dlp".to_string()),
             };
             let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
             ui.painter().circle_filled(r.center(), 4.5, dot);
@@ -894,17 +904,37 @@ fn looks_like_link(s: &str) -> bool {
     l.starts_with("http://") || l.starts_with("https://") || l.starts_with("www.") || l.starts_with("youtu.be/") || l.starts_with("youtube.com/") || l.starts_with("music.youtube.com/")
 }
 
+/// The system's file browser for this platform.
+const FILE_BROWSER: &str = if cfg!(windows) {
+    "explorer"
+} else if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
+
 fn open_folder(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
-    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    let _ = std::process::Command::new(FILE_BROWSER).arg(dir).spawn();
 }
 
+/// Shows the file selected in its folder (only the folder on Linux).
 fn select_file(f: &Path) {
-    if f.exists() {
-        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", f.display())).spawn();
-    } else if let Some(d) = f.parent() {
-        open_folder(d);
+    if !f.exists() {
+        if let Some(d) = f.parent() {
+            open_folder(d);
+        }
+        return;
     }
+    let mut cmd = std::process::Command::new(FILE_BROWSER);
+    if cfg!(windows) {
+        cmd.arg(format!("/select,{}", f.display()));
+    } else if cfg!(target_os = "macos") {
+        cmd.arg("-R").arg(f);
+    } else {
+        cmd.arg(f.parent().unwrap_or(f));
+    }
+    let _ = cmd.spawn();
 }
 
 fn app_icon() -> egui::IconData {
