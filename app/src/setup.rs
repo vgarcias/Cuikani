@@ -1,5 +1,5 @@
-//! Gets the engines ready at start-up: downloads yt-dlp and ffmpeg into the app's own
-//! folder (%LOCALAPPDATA%\Cuikani\bin) when they are missing, and updates yt-dlp.
+//! Gets the engines ready at start-up: downloads yt-dlp, ffmpeg and deno into the app's
+//! own folder (%LOCALAPPDATA%\Cuikani\bin) when they are missing, and updates yt-dlp.
 //! Every download is checked against the SHA-256 GitHub publishes for that release
 //! before it is used; a file that does not match is thrown away.
 
@@ -17,6 +17,10 @@ const YTDLP_SUMS: &str = "SHA2-256SUMS";
 const FFMPEG_RELEASE: &str = "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/tags/latest";
 const FFMPEG_ASSET: &str = "ffmpeg-master-latest-win64-gpl-shared.zip";
 const FFMPEG_SUMS: &str = "checksums.sha256";
+/// Deno: the JavaScript runtime yt-dlp uses for YouTube's player code.
+const DENO_RELEASE: &str = "https://api.github.com/repos/denoland/deno/releases/latest";
+const DENO_ASSET: &str = "deno-x86_64-pc-windows-msvc.zip";
+const DENO_SUMS: &str = "deno-x86_64-pc-windows-msvc.zip.sha256sum";
 
 #[derive(Clone, Default)]
 pub struct Status {
@@ -67,12 +71,20 @@ pub fn run(preferred: Option<PathBuf>, st: Shared, repaint: impl Fn()) {
         (None, None) => problems.push("No se encontró la carpeta LOCALAPPDATA".into()),
     }
 
-    if tools.ffmpeg.is_none() {
-        if let Some(d) = &dir {
-            match install_ffmpeg(&d.join("ffmpeg"), &st, repaint) {
-                Ok(()) => note = Some(note.map_or("ffmpeg descargado".into(), |n| format!("{n} · ffmpeg descargado"))),
-                Err(e) => problems.push(format!("No se pudo descargar ffmpeg: {e}")),
+    let missing = [(tools.ffmpeg.is_none(), &FFMPEG, "ffmpeg"), (tools.deno.is_none(), &DENO, "deno")];
+    for (is_missing, eng, sub) in missing {
+        let (true, Some(d)) = (is_missing, &dir) else { continue };
+        match install_zip(eng, &d.join(sub), &st, repaint) {
+            Ok(()) => {
+                let done = format!("{} descargado", eng.label);
+                note = Some(note.map_or(done.clone(), |n| format!("{n} · {done}")));
             }
+            // Without deno yt-dlp still works for many videos, so this is only a note.
+            Err(e) if eng.main == "deno.exe" => {
+                let m = format!("No se pudo descargar deno: {e}");
+                note = Some(note.map_or(m.clone(), |n| format!("{n} · {m}")));
+            }
+            Err(e) => problems.push(format!("No se pudo descargar {}: {e}", eng.label)),
         }
     }
 
@@ -200,32 +212,69 @@ fn install_ytdlp(dir: &Path, st: &Shared, repaint: &dyn Fn()) -> Result<(), Stri
     })
 }
 
-/// True for the files Cuikani needs from the ffmpeg zip's `bin` folder.
-fn wanted(file_name: &str) -> bool {
-    let l = file_name.to_ascii_lowercase();
-    l == "ffmpeg.exe" || l == "ffprobe.exe" || l.ends_with(".dll")
+/// True for the files Cuikani needs from the ffmpeg zip: `<root>/bin/{ffmpeg,ffprobe}.exe, *.dll`.
+fn ffmpeg_wanted(p: &Path) -> bool {
+    let in_bin = p.parent().and_then(|d| d.file_name()).is_some_and(|n| n.eq_ignore_ascii_case("bin"));
+    let l = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    in_bin && (l == "ffmpeg.exe" || l == "ffprobe.exe" || l.ends_with(".dll"))
 }
 
-fn install_ffmpeg(dir: &Path, st: &Shared, repaint: &dyn Fn()) -> Result<(), String> {
-    set(st, repaint, |s| s.message = "Buscando ffmpeg…".into());
-    let (url, sha) = asset(FFMPEG_RELEASE, FFMPEG_ASSET, FFMPEG_SUMS)?;
+/// The deno zip holds just `deno.exe` at its root.
+fn deno_wanted(p: &Path) -> bool {
+    p.parent().is_some_and(|d| d.as_os_str().is_empty())
+        && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("deno.exe"))
+}
+
+/// One engine shipped as a zip on GitHub.
+struct ZipEngine {
+    label: &'static str,
+    release: &'static str,
+    asset: &'static str,
+    sums: &'static str,
+    /// Files to take from the archive (by their path inside it).
+    wanted: fn(&Path) -> bool,
+    /// The file the app looks for; written last so it only appears once all is there.
+    main: &'static str,
+}
+
+const FFMPEG: ZipEngine = ZipEngine {
+    label: "ffmpeg",
+    release: FFMPEG_RELEASE,
+    asset: FFMPEG_ASSET,
+    sums: FFMPEG_SUMS,
+    wanted: ffmpeg_wanted,
+    main: "ffmpeg.exe",
+};
+
+const DENO: ZipEngine = ZipEngine {
+    label: "deno",
+    release: DENO_RELEASE,
+    asset: DENO_ASSET,
+    sums: DENO_SUMS,
+    wanted: deno_wanted,
+    main: "deno.exe",
+};
+
+fn install_zip(e: &ZipEngine, dir: &Path, st: &Shared, repaint: &dyn Fn()) -> Result<(), String> {
+    set(st, repaint, |s| s.message = format!("Buscando {}…", e.label));
+    let (url, sha) = asset(e.release, e.asset, e.sums)?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let zip_path = part(&dir.join(FFMPEG_ASSET));
-    download(&url, &zip_path, &sha, "Descargando ffmpeg", st, repaint)?;
+    let zip_path = part(&dir.join(e.asset));
+    download(&url, &zip_path, &sha, &format!("Descargando {}", e.label), st, repaint)?;
     set(st, repaint, |s| {
-        s.message = "Instalando ffmpeg…".into();
+        s.message = format!("Instalando {}…", e.label);
         s.fraction = None;
     });
-    let result = extract_ffmpeg(&zip_path, dir);
+    let result = extract(&zip_path, dir, e);
     let _ = std::fs::remove_file(&zip_path);
     result
 }
 
-fn extract_ffmpeg(zip_path: &Path, dir: &Path) -> Result<(), String> {
+fn extract(zip_path: &Path, dir: &Path, e: &ZipEngine) -> Result<(), String> {
     let f = std::fs::File::open(zip_path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
-    // Everything in <root>/bin/ that we want, keyed by its bare file name (never a path
-    // from the archive, so nothing can be written outside `dir`).
+    // Wanted files keyed by their bare file name (never a path from the archive,
+    // so nothing can be written outside `dir`).
     let mut picked: Vec<(usize, String)> = Vec::new();
     for i in 0..zip.len() {
         let entry = zip.by_index(i).map_err(|e| e.to_string())?;
@@ -233,17 +282,15 @@ fn extract_ffmpeg(zip_path: &Path, dir: &Path) -> Result<(), String> {
             continue;
         }
         let Some(p) = entry.enclosed_name() else { continue };
-        let in_bin = p.parent().and_then(|d| d.file_name()).is_some_and(|n| n.eq_ignore_ascii_case("bin"));
         let Some(name) = p.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
-        if in_bin && wanted(&name) {
+        if (e.wanted)(&p) {
             picked.push((i, name));
         }
     }
-    if !picked.iter().any(|(_, n)| n.eq_ignore_ascii_case("ffmpeg.exe")) {
-        return Err("el paquete de ffmpeg no trae ffmpeg.exe".into());
+    if !picked.iter().any(|(_, n)| n.eq_ignore_ascii_case(e.main)) {
+        return Err(format!("el paquete de {} no trae {}", e.label, e.main));
     }
-    // ffmpeg.exe last: once it is in place, everything it needs is already there.
-    picked.sort_by_key(|(_, n)| n.eq_ignore_ascii_case("ffmpeg.exe"));
+    picked.sort_by_key(|(_, n)| n.eq_ignore_ascii_case(e.main));
     for (i, name) in picked {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
         let target = dir.join(&name);
@@ -277,8 +324,11 @@ mod tests {
 
     #[test]
     fn picks_only_needed_files() {
-        assert!(wanted("ffmpeg.exe") && wanted("FFPROBE.EXE") && wanted("avcodec-62.dll"));
-        assert!(!wanted("ffplay.exe") && !wanted("readme.txt"));
+        let w = |s: &str| ffmpeg_wanted(Path::new(s));
+        assert!(w("ff-win64/bin/ffmpeg.exe") && w("ff-win64/bin/FFPROBE.EXE") && w("ff-win64/bin/avcodec-62.dll"));
+        assert!(!w("ff-win64/bin/ffplay.exe") && !w("ff-win64/doc/readme.txt") && !w("ff-win64/lib/x.dll"));
+        assert!(deno_wanted(Path::new("deno.exe")));
+        assert!(!deno_wanted(Path::new("sub/deno.exe")) && !deno_wanted(Path::new("other.exe")));
     }
 
     /// Real downloads into a throw-away LOCALAPPDATA:
@@ -299,6 +349,7 @@ mod tests {
         assert_eq!(tools.ytdlp, Some(m.join("yt-dlp.exe")));
         assert_eq!(tools.ffmpeg, Some(m.join("ffmpeg").join("ffmpeg.exe")));
         assert!(m.join("ffmpeg").join("ffprobe.exe").is_file());
+        assert_eq!(tools.deno, Some(m.join("deno").join("deno.exe")));
         assert!(engine::version(&m.join("yt-dlp.exe")).is_some());
         // Second start: nothing missing, so it only asks yt-dlp to update itself.
         run(None, st.clone(), || {});

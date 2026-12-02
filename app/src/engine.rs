@@ -34,6 +34,8 @@ pub enum Update {
 pub struct Tools {
     pub ytdlp: Option<PathBuf>,
     pub ffmpeg: Option<PathBuf>,
+    /// JavaScript runtime yt-dlp needs for YouTube's player code.
+    pub deno: Option<PathBuf>,
 }
 
 fn exe_name(base: &str) -> String {
@@ -59,6 +61,7 @@ fn candidate_dirs(preferred: Option<&Path>) -> Vec<PathBuf> {
     }
     if let Some(m) = managed_dir() {
         dirs.push(m.join("ffmpeg"));
+        dirs.push(m.join("deno"));
         dirs.push(m);
     }
     // No working folder or fixed shared folders here: another user could plant an
@@ -81,7 +84,8 @@ pub fn find_tools(preferred: Option<&Path>) -> Tools {
     }
     ff_dirs.extend(dirs);
     let ffmpeg = ff_dirs.iter().map(|d| d.join(exe_name("ffmpeg"))).find(|p| p.is_file());
-    Tools { ytdlp, ffmpeg }
+    let deno = ff_dirs.iter().map(|d| d.join(exe_name("deno"))).find(|p| p.is_file());
+    Tools { ytdlp, ffmpeg, deno }
 }
 
 fn base_command(ytdlp: &Path) -> Command {
@@ -118,6 +122,7 @@ pub fn self_update(ytdlp: &Path) -> Result<String, String> {
 pub struct Request<'a> {
     pub ytdlp: &'a Path,
     pub ffmpeg: Option<&'a Path>,
+    pub deno: Option<&'a Path>,
     pub url: &'a str,
     pub out_dir: &'a Path,
     pub embed_meta: bool,
@@ -142,6 +147,9 @@ pub fn arguments(req: &Request) -> Vec<String> {
     ]);
     if let Some(ff) = req.ffmpeg {
         a.extend(["--ffmpeg-location".into(), ff.to_string_lossy().into_owned()]);
+    }
+    if let Some(d) = req.deno {
+        a.extend(["--js-runtimes".into(), format!("deno:{}", d.to_string_lossy())]);
     }
     a.extend([
         "--encoding".into(), "utf-8".into(),
@@ -303,6 +311,7 @@ mod tests {
         let req = Request {
             ytdlp: Path::new("yt-dlp.exe"),
             ffmpeg: None,
+            deno: None,
             url: "https://youtu.be/x",
             out_dir: Path::new("C:/M"),
             embed_meta: true,
@@ -314,6 +323,10 @@ mod tests {
         assert!(a.ends_with("-- https://youtu.be/x"));
         assert!(a.contains("before_dl:TITLE|%(title)j"));
         assert!(a.contains("after_move:FILE|%(filepath)j"));
+        assert!(!a.contains("--js-runtimes"));
+        let deno = Path::new("C:/d/deno.exe");
+        let with_deno = arguments(&Request { deno: Some(deno), ..req }).join(" ");
+        assert!(with_deno.contains("--js-runtimes deno:C:/d/deno.exe"));
     }
 
     #[test]
@@ -368,6 +381,7 @@ mod live {
         let req = Request {
             ytdlp: &ytdlp,
             ffmpeg: tools.ffmpeg.as_deref(),
+            deno: tools.deno.as_deref(),
             url: "https://www.youtube.com/watch?v=jNQXAC9IVRw",
             out_dir: &out,
             embed_meta: true,

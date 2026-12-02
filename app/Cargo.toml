@@ -1,6 +1,6 @@
 [package]
 name = "cuikani"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Descarga el audio de enlaces de YouTube en MP3 con la mejor calidad"
 license = "MIT"

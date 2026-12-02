@@ -112,6 +112,7 @@ impl Job {
 struct Engine {
     ytdlp: Option<PathBuf>,
     ffmpeg: Option<PathBuf>,
+    deno: Option<PathBuf>,
     version: Arc<Mutex<Option<String>>>,
     updating: Arc<Mutex<Option<Result<String, String>>>>,
     update_busy: Arc<Mutex<bool>>,
@@ -132,6 +133,7 @@ impl Engine {
         Self {
             ytdlp: tools.ytdlp,
             ffmpeg: tools.ffmpeg,
+            deno: tools.deno,
             version,
             updating: Arc::new(Mutex::new(None)),
             update_busy: Arc::new(Mutex::new(false)),
@@ -345,6 +347,7 @@ impl App {
             let url = job.url.clone();
             let out_dir = job.out_dir.clone();
             let ffmpeg = self.engine.ffmpeg.clone();
+            let deno = self.engine.deno.clone();
             let embed = self.cfg.embed_meta;
             let playlist = self.cfg.whole_playlist;
             let ytdlp = ytdlp.clone();
@@ -354,6 +357,7 @@ impl App {
                 let req = engine::Request {
                     ytdlp: &ytdlp,
                     ffmpeg: ffmpeg.as_deref(),
+                    deno: deno.as_deref(),
                     url: &url,
                     out_dir: &out_dir,
                     embed_meta: embed,
@@ -573,9 +577,10 @@ impl App {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
             ui.painter().circle_filled(r.center(), 4.5, dot);
             let tip = format!(
-                "yt-dlp: {}\nffmpeg: {}",
+                "yt-dlp: {}\nffmpeg: {}\ndeno: {}",
                 self.engine.ytdlp.as_ref().map(|p| p.display().to_string()).unwrap_or("—".into()),
-                self.engine.ffmpeg.as_ref().map(|p| p.display().to_string()).unwrap_or("—".into())
+                self.engine.ffmpeg.as_ref().map(|p| p.display().to_string()).unwrap_or("—".into()),
+                self.engine.deno.as_ref().map(|p| p.display().to_string()).unwrap_or("—".into())
             );
             ui.label(RichText::new(text).color(MUTED).size(13.0)).on_hover_text(tip);
 
