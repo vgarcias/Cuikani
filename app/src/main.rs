@@ -584,23 +584,16 @@ impl App {
                 (Some(_), None) => (WARN, format!("yt-dlp listo · falta ffmpeg (necesario para MP3){FFMPEG_HINT}")),
                 (None, _) => (BAD, "No se encontró yt-dlp".to_string()),
             };
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-            ui.painter().circle_filled(r.center(), 4.5, dot);
             let tip = format!(
                 "yt-dlp: {}\nffmpeg: {}\ndeno: {}",
                 self.engine.ytdlp.as_ref().map(|p| p.display().to_string()).unwrap_or("—".into()),
                 self.engine.ffmpeg.as_ref().map(|p| p.display().to_string()).unwrap_or("—".into()),
                 self.engine.deno.as_ref().map(|p| p.display().to_string()).unwrap_or("—".into())
             );
-            ui.label(RichText::new(text).color(MUTED).size(13.0)).on_hover_text(tip);
+            let note = self.engine.updating.lock().unwrap().clone().or(setup.note);
 
-            if let Some(res) = self.engine.updating.lock().unwrap().clone().or(setup.note) {
-                match res {
-                    Ok(m) => ui.label(RichText::new(format!("· {m}")).color(OK).size(13.0)),
-                    Err(m) => ui.label(RichText::new(format!("· {m}")).color(BAD).size(13.0)),
-                };
-            }
-
+            // Buttons first (right-aligned) so they always keep their room;
+            // the status text then fills what is left and gets truncated.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("📂 Abrir carpeta de música").clicked() {
                     open_folder(&self.cfg.out_dir);
@@ -633,6 +626,21 @@ impl App {
                         ctx.request_repaint();
                     });
                 }
+
+                ui.add_space(8.0);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.5, dot);
+                    ui.add(egui::Label::new(RichText::new(text).color(MUTED).size(13.0)).truncate())
+                        .on_hover_text(tip);
+                    if let Some(res) = note {
+                        let (m, c) = match res {
+                            Ok(m) => (m, OK),
+                            Err(m) => (m, BAD),
+                        };
+                        ui.add(egui::Label::new(RichText::new(format!("· {m}")).color(c).size(13.0)).truncate());
+                    }
+                });
             });
         });
     }
