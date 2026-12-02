@@ -371,11 +371,14 @@ mod tests {
 
     #[test]
     fn files_must_stay_in_out_dir() {
-        let dir = Path::new(r"C:\M");
-        assert!(inside(Path::new(r"C:\M\a.mp3"), dir));
-        assert!(!inside(Path::new(r"\\evil\share\a.mp3"), dir));
-        assert!(!inside(Path::new(r"C:\M\..\Windows\a.exe"), dir));
-        assert!(!inside(Path::new(r"C:\Other\a.mp3"), dir));
+        // Built with join so the separators are right on every system.
+        let root = std::env::temp_dir();
+        let dir = root.join("M");
+        assert!(inside(&dir.join("a.mp3"), &dir));
+        assert!(!inside(&dir.join("..").join("Windows").join("a.exe"), &dir));
+        assert!(!inside(&root.join("Other").join("a.mp3"), &dir));
+        #[cfg(windows)]
+        assert!(!inside(Path::new(r"\\evil\share\a.mp3"), Path::new(r"C:\M")));
     }
 
     #[test]
