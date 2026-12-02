@@ -36,7 +36,19 @@ yt-dlp -f bestaudio/best -x --audio-format mp3 --audio-quality 0
 * Verified live: "Me at the zoo" → MP3, 48 kHz stereo, VBR ~225 kb/s, title, artist,
   chapters and cover embedded.
 * yt-dlp.exe and ffmpeg.exe are looked for in: the folder chosen in "Buscar motor…", the
-  app's folder (and its `bin`), then PATH. The working folder and fixed shared folders are
+  app's folder (and its `bin`), `%LOCALAPPDATA%\Cuikani\bin` (and its `ffmpeg`), then PATH. The working folder and fixed shared folders are
   not searched, so another user cannot plant an exe that runs at start-up.
 * Title and file are printed as JSON (`%(title)j`, `%(filepath)j`) so a newline in a title
   cannot fake a `FILE|` line, and only files inside the chosen folder are accepted.
+
+## Engines at start-up (`src/setup.rs`)
+
+* yt-dlp missing → download `yt-dlp.exe` from the latest yt-dlp/yt-dlp release.
+* yt-dlp present → `yt-dlp -U` (yt-dlp checks its own update). A failure is only a note.
+* ffmpeg missing → download `ffmpeg-master-latest-win64-gpl-shared.zip` (yt-dlp/FFmpeg-Builds,
+  tag `latest`) and take only `bin/ffmpeg.exe`, `bin/ffprobe.exe` and `bin/*.dll`, written by
+  bare file name into `%LOCALAPPDATA%\Cuikani\bin\ffmpeg`; ffmpeg.exe goes last.
+* Every download is hashed while it is written and kept only if it matches the SHA-256 that
+  GitHub publishes for the asset (`digest`), or the release's `SHA2-256SUMS` /
+  `checksums.sha256`. Files land under a `.part` name and are renamed only once verified.
+* Downloads in the list wait until this work ends, so yt-dlp is never replaced mid-download.

@@ -3,6 +3,7 @@
 //! YouTube link as an MP3 in the best quality (see MECHANICS.md).
 
 mod engine;
+mod setup;
 
 use eframe::egui;
 use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText, Stroke, Vec2};
@@ -145,6 +146,7 @@ struct App {
     jobs: Arc<Mutex<Vec<Job>>>,
     next_id: u64,
     engine: Engine,
+    setup: setup::Shared,
     screenshot: Option<PathBuf>,
     frames: u64,
     shot_requested: bool,
@@ -234,14 +236,30 @@ impl App {
             jobs: Arc::new(Mutex::new(Vec::new())),
             next_id: 1,
             engine,
+            setup: Arc::new(Mutex::new(setup::Status::default())),
             screenshot,
             frames: 0,
             shot_requested: false,
         };
         if app.screenshot.is_some() {
             app.fill_sample();
+        } else {
+            app.start_setup(&cc.egui_ctx);
         }
         app
+    }
+
+    /// Downloads missing engines and updates yt-dlp in the background.
+    fn start_setup(&mut self, ctx: &egui::Context) {
+        let st = self.setup.clone();
+        st.lock().unwrap().running = true;
+        let preferred = self.cfg.tools_dir.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || setup::run(preferred, st, move || ctx.request_repaint()));
+    }
+
+    fn setup_running(&self) -> bool {
+        self.setup.lock().unwrap().running
     }
 
     /// Sample rows shown in the --screenshot picture (nothing is downloaded).
@@ -294,7 +312,8 @@ impl App {
             self.input_error = Some(format!("Esto no parece un enlace: {}", bad[0]));
             return;
         }
-        if self.engine.ytdlp.is_none() {
+        // While the engine is being prepared, links wait in the list.
+        if self.engine.ytdlp.is_none() && !self.setup_running() {
             self.input_error = Some("No se encontró yt-dlp.exe. Usa «Buscar motor…» abajo.".into());
             return;
         }
@@ -311,7 +330,7 @@ impl App {
 
     /// Starts waiting downloads while fewer than MAX_PARALLEL run.
     fn pump(&mut self, ctx: &egui::Context) {
-        if self.screenshot.is_some() {
+        if self.screenshot.is_some() || self.setup_running() {
             return;
         }
         let Some(ytdlp) = self.engine.ytdlp.clone() else { return };
@@ -529,7 +548,20 @@ impl App {
     }
 
     fn footer(&mut self, ui: &mut egui::Ui) {
+        let setup = self.setup.lock().unwrap().clone();
         ui.horizontal(|ui| {
+            if setup.running {
+                ui.add(egui::Spinner::new().size(12.0).color(ACCENT2));
+                let text = match setup.fraction {
+                    Some(f) => format!("{} {:.0}%", setup.message, f * 100.0),
+                    None => setup.message.clone(),
+                };
+                ui.label(RichText::new(text).color(MUTED).size(13.0));
+                if let Some(f) = setup.fraction {
+                    ui.add(egui::ProgressBar::new(f).desired_width(120.0).desired_height(6.0).fill(ACCENT2));
+                }
+                return;
+            }
             let (dot, text) = match (&self.engine.ytdlp, &self.engine.ffmpeg) {
                 (Some(_), Some(_)) => {
                     let v = self.engine.version.lock().unwrap().clone().unwrap_or_else(|| "…".into());
@@ -547,7 +579,7 @@ impl App {
             );
             ui.label(RichText::new(text).color(MUTED).size(13.0)).on_hover_text(tip);
 
-            if let Some(res) = self.engine.updating.lock().unwrap().clone() {
+            if let Some(res) = self.engine.updating.lock().unwrap().clone().or(setup.note) {
                 match res {
                     Ok(m) => ui.label(RichText::new(format!("· {m}")).color(OK).size(13.0)),
                     Err(m) => ui.label(RichText::new(format!("· {m}")).color(BAD).size(13.0)),
@@ -594,6 +626,11 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Engines just got ready: look for them again (new paths, new version).
+        let finished = std::mem::take(&mut self.setup.lock().unwrap().finished);
+        if finished {
+            self.engine = Engine::detect(&self.cfg, &ctx);
+        }
         self.pump(&ctx);
 
         egui::Panel::bottom("footer")

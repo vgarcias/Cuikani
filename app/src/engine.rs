@@ -40,6 +40,11 @@ fn exe_name(base: &str) -> String {
     if cfg!(windows) { format!("{base}.exe") } else { base.to_string() }
 }
 
+/// Where Cuikani keeps the engines it downloads itself (per user, not shared).
+pub fn managed_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Cuikani").join("bin"))
+}
+
 /// Folders to look in for yt-dlp and ffmpeg, best first.
 fn candidate_dirs(preferred: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -51,6 +56,10 @@ fn candidate_dirs(preferred: Option<&Path>) -> Vec<PathBuf> {
             dirs.push(d.to_path_buf());
             dirs.push(d.join("bin"));
         }
+    }
+    if let Some(m) = managed_dir() {
+        dirs.push(m.join("ffmpeg"));
+        dirs.push(m);
     }
     // No working folder or fixed shared folders here: another user could plant an
     // exe there and the app runs it at start-up (`--version`).
