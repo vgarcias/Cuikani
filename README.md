@@ -13,7 +13,7 @@ Cuikani es una interfaz gráfica sobre [yt-dlp](https://github.com/yt-dlp/yt-dlp
 Cuikani usa [yt-dlp](https://github.com/yt-dlp/yt-dlp), [ffmpeg](https://ffmpeg.org/) y [deno](https://deno.com/) (el entorno de JavaScript que yt-dlp necesita para YouTube) y se encarga de ellos al iniciar:
 
 - Si no los encuentra, los descarga de sus versiones oficiales en GitHub ([yt-dlp](https://github.com/yt-dlp/yt-dlp/releases), el [ffmpeg compilado por yt-dlp](https://github.com/yt-dlp/FFmpeg-Builds/releases) y [deno](https://github.com/denoland/deno/releases)) a `%LOCALAPPDATA%\Cuikani\bin`. Cada archivo se verifica con la suma SHA-256 que publica GitHub antes de usarlo; si no coincide, se descarta.
-- Si ya están, actualiza yt-dlp (`yt-dlp -U`), porque YouTube cambia a menudo.
+- Los mantiene al día: yt-dlp en cada inicio (`yt-dlp -U`), porque YouTube cambia a menudo; deno y ffmpeg, si los descargó Cuikani, cuando sale una versión nueva (lo revisa cada 7 y 30 días). Si tienes tus propias copias, no las toca.
 
 También puedes usar los tuyos: Cuikani los busca en la carpeta elegida en "Buscar motor…", la carpeta de la app (y su `bin`), `%LOCALAPPDATA%\Cuikani\bin` y el `PATH`.
 

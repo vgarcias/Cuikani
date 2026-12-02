@@ -1,5 +1,7 @@
 //! Gets the engines ready at start-up: downloads yt-dlp, ffmpeg and deno into the app's
-//! own folder (%LOCALAPPDATA%\Cuikani\bin) when they are missing, and updates yt-dlp.
+//! own folder (%LOCALAPPDATA%\Cuikani\bin) when they are missing, and keeps them up to
+//! date: yt-dlp on every start (`-U`), and the ffmpeg and deno copies Cuikani installed
+//! when a newer build is published (looked for every 30 and 7 days).
 //! Every download is checked against the SHA-256 GitHub publishes for that release
 //! before it is used; a file that does not match is thrown away.
 
@@ -71,20 +73,24 @@ pub fn run(preferred: Option<PathBuf>, st: Shared, repaint: impl Fn()) {
         (None, None) => problems.push("No se encontró la carpeta LOCALAPPDATA".into()),
     }
 
-    let missing = [(tools.ffmpeg.is_none(), &FFMPEG, "ffmpeg"), (tools.deno.is_none(), &DENO, "deno")];
-    for (is_missing, eng, sub) in missing {
-        let (true, Some(d)) = (is_missing, &dir) else { continue };
-        match install_zip(eng, &d.join(sub), &st, repaint) {
-            Ok(()) => {
-                let done = format!("{} descargado", eng.label);
-                note = Some(note.map_or(done.clone(), |n| format!("{n} · {done}")));
+    if let Some(m) = &dir {
+        clean_leftovers(m);
+        let now = now_secs();
+        for (e, found) in [(&FFMPEG, tools.ffmpeg.as_deref()), (&DENO, tools.deno.as_deref())] {
+            let last = read_marker(&m.join(e.sub)).1;
+            let Some(action) = plan(found, &m.join(e.sub).join(e.main), last, now, e.check_every_days) else { continue };
+            let add = |note: &mut Option<String>, msg: String| {
+                *note = Some(note.take().map_or(msg.clone(), |n| format!("{n} · {msg}")));
+            };
+            match (action, prepare_zip(e, m, action, &st, repaint)) {
+                (_, Ok(false)) => {}
+                (Action::Install, Ok(true)) => add(&mut note, format!("{} descargado", e.label)),
+                (Action::Update, Ok(true)) => add(&mut note, format!("{} actualizado", e.label)),
+                // The old copy is still there and works.
+                (Action::Update, Err(err)) => add(&mut note, format!("{} no se pudo actualizar: {err}", e.label)),
+                (Action::Install, Err(err)) if e.optional => add(&mut note, format!("No se pudo descargar {}: {err}", e.label)),
+                (Action::Install, Err(err)) => problems.push(format!("No se pudo descargar {}: {err}", e.label)),
             }
-            // Without deno yt-dlp still works for many videos, so this is only a note.
-            Err(e) if eng.main == "deno.exe" => {
-                let m = format!("No se pudo descargar deno: {e}");
-                note = Some(note.map_or(m.clone(), |n| format!("{n} · {m}")));
-            }
-            Err(e) => problems.push(format!("No se pudo descargar {}: {e}", eng.label)),
         }
     }
 
@@ -233,8 +239,14 @@ struct ZipEngine {
     sums: &'static str,
     /// Files to take from the archive (by their path inside it).
     wanted: fn(&Path) -> bool,
-    /// The file the app looks for; written last so it only appears once all is there.
+    /// The file the app looks for.
     main: &'static str,
+    /// Its own folder inside the managed folder.
+    sub: &'static str,
+    /// How often to look for a newer build of a copy Cuikani installed.
+    check_every_days: u64,
+    /// Without it yt-dlp still works for many videos, so failing is only a note.
+    optional: bool,
 }
 
 const FFMPEG: ZipEngine = ZipEngine {
@@ -244,6 +256,10 @@ const FFMPEG: ZipEngine = ZipEngine {
     sums: FFMPEG_SUMS,
     wanted: ffmpeg_wanted,
     main: "ffmpeg.exe",
+    sub: "ffmpeg",
+    // New builds come out every day and weigh ~90 MB; MP3 conversion rarely needs them.
+    check_every_days: 30,
+    optional: false,
 };
 
 const DENO: ZipEngine = ZipEngine {
@@ -253,21 +269,121 @@ const DENO: ZipEngine = ZipEngine {
     sums: DENO_SUMS,
     wanted: deno_wanted,
     main: "deno.exe",
+    sub: "deno",
+    check_every_days: 7,
+    optional: true,
 };
 
-fn install_zip(e: &ZipEngine, dir: &Path, st: &Shared, repaint: &dyn Fn()) -> Result<(), String> {
-    set(st, repaint, |s| s.message = format!("Buscando {}…", e.label));
-    let (url, sha) = asset(e.release, e.asset, e.sums)?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let zip_path = part(&dir.join(e.asset));
-    download(&url, &zip_path, &sha, &format!("Descargando {}", e.label), st, repaint)?;
+/// Written next to an engine Cuikani installed: which build it is and when we last looked.
+const MARKER: &str = "cuikani-install.json";
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// (sha256 of the installed asset, last check in Unix seconds).
+fn read_marker(dir: &Path) -> (Option<String>, u64) {
+    let v: serde_json::Value = std::fs::read_to_string(dir.join(MARKER))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    (v["sha256"].as_str().map(str::to_string), v["checked"].as_u64().unwrap_or(0))
+}
+
+fn write_marker(dir: &Path, sha: &str, checked: u64) {
+    let v = serde_json::json!({ "sha256": sha, "checked": checked });
+    let _ = std::fs::write(dir.join(MARKER), v.to_string());
+}
+
+/// True when the last check is older than `days` (or never happened).
+fn due(last_checked: u64, now: u64, days: u64) -> bool {
+    now.saturating_sub(last_checked) >= days * 86_400
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Action {
+    Install,
+    Update,
+}
+
+/// Decides what to do with one zip engine at start-up. `found` is where the app found
+/// it (if anywhere). Copies the person put elsewhere themselves are never touched.
+fn plan(found: Option<&Path>, managed_main: &Path, last_checked: u64, now: u64, days: u64) -> Option<Action> {
+    match found {
+        None => Some(Action::Install),
+        Some(p) if p == managed_main => due(last_checked, now, days).then_some(Action::Update),
+        Some(_) => None,
+    }
+}
+
+/// Installs or updates one zip engine. Ok(true) when new files were put in place.
+fn prepare_zip(e: &ZipEngine, managed: &Path, action: Action, st: &Shared, repaint: &dyn Fn()) -> Result<bool, String> {
+    let final_dir = managed.join(e.sub);
     set(st, repaint, |s| {
-        s.message = format!("Instalando {}…", e.label);
+        s.message = match action {
+            Action::Install => format!("Buscando {}…", e.label),
+            Action::Update => format!("Buscando actualizaciones de {}…", e.label),
+        };
         s.fraction = None;
     });
-    let result = extract(&zip_path, dir, e);
+    let (url, sha) = asset(e.release, e.asset, e.sums)?;
+    if action == Action::Update && read_marker(&final_dir).0.as_deref() == Some(sha.as_str()) {
+        write_marker(&final_dir, &sha, now_secs());
+        return Ok(false);
+    }
+    install_zip(e, managed, &url, &sha, action, st, repaint)?;
+    Ok(true)
+}
+
+/// Unpacks into a fresh folder and swaps it in whole, so a failed or half-done
+/// update never mixes files and the old copy keeps working.
+fn install_zip(e: &ZipEngine, managed: &Path, url: &str, sha: &str, action: Action, st: &Shared, repaint: &dyn Fn()) -> Result<(), String> {
+    let pid = std::process::id();
+    let final_dir = managed.join(e.sub);
+    let new_dir = managed.join(format!("{}.new.{pid}", e.sub));
+    let old_dir = managed.join(format!("{}.old.{pid}", e.sub));
+    let _ = std::fs::remove_dir_all(&new_dir);
+    std::fs::create_dir_all(&new_dir).map_err(|e| e.to_string())?;
+    let verb = if action == Action::Install { "Descargando" } else { "Actualizando" };
+    let zip_path = part(&managed.join(e.asset));
+    let result = (|| -> Result<(), String> {
+        download(url, &zip_path, sha, &format!("{verb} {}", e.label), st, repaint)?;
+        set(st, repaint, |s| {
+            s.message = format!("Instalando {}…", e.label);
+            s.fraction = None;
+        });
+        extract(&zip_path, &new_dir, e)?;
+        write_marker(&new_dir, sha, now_secs());
+        if final_dir.exists() {
+            std::fs::rename(&final_dir, &old_dir)
+                .map_err(|err| format!("{} está en uso, se actualizará la próxima vez ({err})", e.label))?;
+        }
+        if let Err(err) = std::fs::rename(&new_dir, &final_dir) {
+            let _ = std::fs::rename(&old_dir, &final_dir);
+            return Err(err.to_string());
+        }
+        let _ = std::fs::remove_dir_all(&old_dir);
+        Ok(())
+    })();
     let _ = std::fs::remove_file(&zip_path);
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&new_dir);
+    }
     result
+}
+
+/// Removes folders a closed or crashed run left half-done (`<name>.new.<pid>`, `.old.`).
+fn clean_leftovers(managed: &Path) {
+    let Ok(rd) = std::fs::read_dir(managed) else { return };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let leftover = [FFMPEG.sub, DENO.sub].iter().any(|s| {
+            name.starts_with(&format!("{s}.new.")) || name.starts_with(&format!("{s}.old."))
+        });
+        if leftover && entry.path().is_dir() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn extract(zip_path: &Path, dir: &Path, e: &ZipEngine) -> Result<(), String> {
@@ -290,22 +406,14 @@ fn extract(zip_path: &Path, dir: &Path, e: &ZipEngine) -> Result<(), String> {
     if !picked.iter().any(|(_, n)| n.eq_ignore_ascii_case(e.main)) {
         return Err(format!("el paquete de {} no trae {}", e.label, e.main));
     }
-    picked.sort_by_key(|(_, n)| n.eq_ignore_ascii_case(e.main));
     for (i, name) in picked {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
-        let target = dir.join(&name);
-        let tmp = part(&target);
         let copy = (|| -> std::io::Result<()> {
-            let mut out = std::fs::File::create(&tmp)?;
+            let mut out = std::fs::File::create(dir.join(&name))?;
             std::io::copy(&mut entry, &mut out)?;
-            out.flush()?;
-            drop(out);
-            std::fs::rename(&tmp, &target)
+            out.flush()
         })();
-        if let Err(e) = copy {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{name}: {e}"));
-        }
+        copy.map_err(|err| format!("{name}: {err}"))?;
     }
     Ok(())
 }
@@ -354,6 +462,71 @@ mod tests {
         // Second start: nothing missing, so it only asks yt-dlp to update itself.
         run(None, st.clone(), || {});
         println!("second note: {:?}", st.lock().unwrap().note);
+
+        // Our deno looks stale and its check is due: it gets replaced by the new build.
+        let deno_dir = m.join("deno");
+        write_marker(&deno_dir, "old-build", 0);
+        run(None, st.clone(), || {});
+        let note = format!("{:?}", st.lock().unwrap().note);
+        println!("update note: {note}");
+        assert!(note.contains("deno actualizado"), "{note}");
+        let (sha, checked) = read_marker(&deno_dir);
+        assert_ne!(sha.as_deref(), Some("old-build"));
+        assert!(checked > 0);
+        assert!(deno_dir.join("deno.exe").is_file());
+
+        // Check due but already the newest build: nothing is downloaded.
+        write_marker(&deno_dir, sha.as_deref().unwrap(), 0);
+        run(None, st.clone(), || {});
+        let note = format!("{:?}", st.lock().unwrap().note);
+        assert!(!note.contains("deno"), "{note}");
+        assert!(read_marker(&deno_dir).1 > 0);
+
+        // deno running while an update is due: Windows lets the folder be moved, so the
+        // update goes ahead; the old folder (still in use) is removed on the next start.
+        write_marker(&deno_dir, "old-build", 0);
+        let busy = std::process::Command::new(deno_dir.join("deno.exe"))
+            .args(["eval", "await new Promise(r => setTimeout(r, 120000))"])
+            .spawn()
+            .unwrap();
+        let mut busy = busy;
+        run(None, st.clone(), || {});
+        let _ = busy.kill();
+        let _ = busy.wait();
+        let note = format!("{:?}", st.lock().unwrap().note);
+        println!("in-use note: {note}");
+        assert!(note.contains("deno actualizado"), "{note}");
+        assert!(deno_dir.join("deno.exe").is_file());
+        assert!(engine::find_tools(None).deno.is_some());
+        run(None, st.clone(), || {}); // next start cleans up
+        let leftovers: Vec<_> = std::fs::read_dir(&m).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".new.") || n.contains(".old."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn decides_install_or_update() {
+        let managed = Path::new(r"C:\L\Cuikani\bin\deno\deno.exe");
+        let day = 86_400;
+        assert_eq!(plan(None, managed, 0, 100 * day, 7), Some(Action::Install));
+        // Our copy: only once the wait is over.
+        assert_eq!(plan(Some(managed), managed, 95 * day, 100 * day, 7), None);
+        assert_eq!(plan(Some(managed), managed, 93 * day, 100 * day, 7), Some(Action::Update));
+        assert_eq!(plan(Some(managed), managed, 0, 100 * day, 7), Some(Action::Update));
+        // Someone else's copy (PATH, chosen folder): never touched.
+        assert_eq!(plan(Some(Path::new(r"C:\tools\deno.exe")), managed, 0, 100 * day, 7), None);
+    }
+
+    #[test]
+    fn marker_round_trip() {
+        let dir = std::env::temp_dir().join(format!("cuikani-marker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_marker(&dir), (None, 0));
+        write_marker(&dir, "abc", 42);
+        assert_eq!(read_marker(&dir), (Some("abc".into()), 42));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

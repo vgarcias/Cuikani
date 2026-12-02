@@ -53,6 +53,13 @@ yt-dlp -f bestaudio/best -x --audio-format mp3 --audio-quality 0
   only a note: yt-dlp still works for many videos without it.
 * When deno is found, each download adds `--js-runtimes deno:<path>` so yt-dlp can solve
   YouTube's JavaScript challenges (verified live: `[jsc:deno] Solving JS challenges using deno`).
+* ffmpeg/deno copies Cuikani installed are kept up to date: a `cuikani-install.json` next to
+  them stores the installed asset's SHA-256 and the last check. When the check is due (ffmpeg
+  every 30 days, deno every 7) and the published SHA-256 differs, the new build is unpacked
+  into `<name>.new.<pid>` and swapped in whole (`<name>` → `<name>.old.<pid>`, new → `<name>`),
+  so a failed update keeps the old copy. Windows allows moving the folder of a running exe;
+  an old folder still in use is removed on the next start. Copies found elsewhere (PATH,
+  the chosen folder) are never touched.
 * Every download is hashed while it is written and kept only if it matches the SHA-256 that
   GitHub publishes for the asset (`digest`), or the release's `SHA2-256SUMS` /
   `checksums.sha256`. Files land under a `.part` name and are renamed only once verified.
