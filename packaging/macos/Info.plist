@@ -8,6 +8,8 @@
 	<string>Cuikani</string>
 	<key>CFBundleExecutable</key>
 	<string>cuikani</string>
+	<key>CFBundleIconFile</key>
+	<string>cuikani</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.vgarcias.cuikani</string>
 	<key>CFBundleInfoDictionaryVersion</key>

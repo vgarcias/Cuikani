@@ -88,7 +88,8 @@ jobs:
           cargo build --release --locked --target x86_64-apple-darwin
           cd ..
           APP=build/dmg/Cuikani.app
-          mkdir -p "$APP/Contents/MacOS" dist
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist
+          cp app/assets/cuikani.icns "$APP/Contents/Resources/cuikani.icns"
           lipo -create -output "$APP/Contents/MacOS/cuikani" \
             app/target/aarch64-apple-darwin/release/cuikani \
             app/target/x86_64-apple-darwin/release/cuikani
@@ -107,7 +108,7 @@ jobs:
           PKG=build/Cuikani-linux-x64
           mkdir -p "$PKG" dist
           install -m 755 app/target/release/cuikani "$PKG/cuikani"
-          cp packaging/linux/cuikani.desktop README.md LICENSE "$PKG/"
+          cp packaging/linux/cuikani.desktop app/assets/cuikani.png README.md LICENSE "$PKG/"
           tar -C build -czf dist/Cuikani-linux-x64.tar.gz Cuikani-linux-x64
           ls -la dist
 

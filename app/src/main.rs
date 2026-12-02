@@ -162,6 +162,7 @@ struct App {
     screenshot: Option<PathBuf>,
     frames: u64,
     shot_requested: bool,
+    logo: egui::TextureHandle,
 }
 
 fn set_fonts(ctx: &egui::Context) {
@@ -252,6 +253,7 @@ impl App {
             screenshot,
             frames: 0,
             shot_requested: false,
+            logo: logo_texture(&cc.egui_ctx),
         };
         if app.screenshot.is_some() {
             app.fill_sample();
@@ -418,9 +420,7 @@ impl App {
 
     fn header(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(46.0), egui::Sense::hover());
-            gradient_rect(ui.painter(), rect, ACCENT, ACCENT2, BG);
-            draw_note(ui.painter(), rect, Color32::WHITE);
+            ui.add(egui::Image::new((self.logo.id(), Vec2::splat(46.0))));
             ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -945,28 +945,26 @@ fn select_file(f: &Path) {
     let _ = cmd.spawn();
 }
 
+/// App logo (generated from branding/Cuikani-logo.png), 256×256 RGBA.
+const LOGO_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
+
+fn logo_rgba() -> image::RgbaImage {
+    image::load_from_memory_with_format(LOGO_PNG, image::ImageFormat::Png)
+        .expect("embedded logo is a valid PNG")
+        .to_rgba8()
+}
+
 fn app_icon() -> egui::IconData {
-    let n = 64usize;
-    let mut rgba = vec![0u8; n * n * 4];
-    for y in 0..n {
-        for x in 0..n {
-            let t = (x + y) as f32 / (2 * n) as f32;
-            let c = lerp_color(ACCENT, ACCENT2, t);
-            let i = (y * n + x) * 4;
-            // rounded square mask
-            let (dx, dy) = ((x as f32 - 31.5).abs() - 20.0, (y as f32 - 31.5).abs() - 20.0);
-            let inside = dx.max(0.0).hypot(dy.max(0.0)) <= 12.0;
-            // note: head + stem
-            let head = ((x as f32 - 27.0).powi(2) + (y as f32 - 41.0).powi(2)).sqrt() < 7.5;
-            let stem = (33.0..37.0).contains(&(x as f32)) && (16.0..42.0).contains(&(y as f32));
-            let flag = (y as f32 - 16.0 - (x as f32 - 35.0) * 0.8).abs() < 2.5 && (35.0..46.0).contains(&(x as f32));
-            if inside {
-                let (r, g, b) = if head || stem || flag { (255, 255, 255) } else { (c.r(), c.g(), c.b()) };
-                rgba[i..i + 4].copy_from_slice(&[r, g, b, 255]);
-            }
-        }
-    }
-    egui::IconData { rgba, width: n as u32, height: n as u32 }
+    let img = logo_rgba();
+    let (width, height) = img.dimensions();
+    egui::IconData { rgba: img.into_raw(), width, height }
+}
+
+fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let img = logo_rgba();
+    let size = [img.width() as usize, img.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    ctx.load_texture("cuikani-logo", color, egui::TextureOptions::LINEAR)
 }
 
 fn main() -> eframe::Result {

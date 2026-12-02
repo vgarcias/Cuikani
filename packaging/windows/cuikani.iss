@@ -29,6 +29,7 @@ OutputBaseFilename=Cuikani-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\..\app\assets\cuikani.ico
 UninstallDisplayIcon={app}\Cuikani.exe
 UninstallDisplayName=Cuikani
 
