@@ -25,3 +25,6 @@
 # Bocetos de marca: solo se versiona el logo fuente
 /branding/*
 !/branding/Cuikani-logo.png
+
+# Ejecutables descargados para probar
+/portable/
