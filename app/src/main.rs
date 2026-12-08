@@ -21,6 +21,8 @@ const TEXT: Color32 = Color32::from_rgb(0xEC, 0xEE, 0xF4);
 const MUTED: Color32 = Color32::from_rgb(0x8C, 0x93, 0xA8);
 const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x3D, 0x6E);
 const ACCENT2: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
+/// The «Abrir reproductor» button.
+const PLAYER: Color32 = Color32::from_rgb(0x9F, 0x67, 0x9A);
 const OK: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
 const BAD: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
 const WARN: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
@@ -156,6 +158,8 @@ struct App {
     url_input: String,
     input_error: Option<String>,
     jobs: Arc<Mutex<Vec<Job>>>,
+    /// The song that finished downloading last, for «Abrir reproductor».
+    last_song: Arc<Mutex<Option<PathBuf>>>,
     next_id: u64,
     engine: Engine,
     setup: setup::Shared,
@@ -247,6 +251,7 @@ impl App {
             url_input: String::new(),
             input_error: None,
             jobs: Arc::new(Mutex::new(Vec::new())),
+            last_song: Arc::new(Mutex::new(None)),
             next_id: 1,
             engine,
             setup: Arc::new(Mutex::new(setup::Status::default())),
@@ -364,6 +369,7 @@ impl App {
             let playlist = self.cfg.whole_playlist;
             let ytdlp = ytdlp.clone();
             let shared = self.jobs.clone();
+            let last_song = self.last_song.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let req = engine::Request {
@@ -412,10 +418,24 @@ impl App {
                     };
                     if result.is_ok() {
                         j.fraction = Some(1.0);
+                        if let Some(f) = j.files.last() {
+                            *last_song.lock().unwrap() = Some(f.clone());
+                        }
                     }
                 });
             });
         }
+    }
+
+    /// Opens the system's music player with the last song downloaded, or with the
+    /// newest MP3 of the music folder when nothing was downloaded in this run.
+    fn open_player(&mut self) {
+        let last = self.last_song.lock().unwrap().clone().filter(|f| f.is_file());
+        self.input_error = match last.or_else(|| newest_song(&self.cfg.out_dir)) {
+            Some(song) if open_with_default_app(&song) => None,
+            Some(_) => Some("No se pudo abrir el reproductor de música.".into()),
+            None => Some("Aún no hay canciones en la carpeta de música: descarga una primero.".into()),
+        };
     }
 
     fn header(&self, ui: &mut egui::Ui) {
@@ -477,32 +497,50 @@ impl App {
                     ui.label(RichText::new(format!("⚠  {e}")).color(BAD));
                 }
                 ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    pill(ui, "🎵  MP3 · mejor calidad (VBR 0)", ACCENT2);
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Guardar en").color(MUTED));
-                    let shown = shorten(&self.cfg.out_dir.display().to_string(), 46);
-                    ui.label(RichText::new(format!("📁 {shown}")).color(TEXT))
-                        .on_hover_text(self.cfg.out_dir.display().to_string());
-                    if ui.small_button("Cambiar…").clicked() {
-                        if let Some(d) = rfd::FileDialog::new().set_directory(&self.cfg.out_dir).pick_folder() {
-                            self.cfg.out_dir = d;
-                            save_config(&self.cfg);
-                        }
+                // The player button first (right-aligned, under «Descargar MP3») so it
+                // keeps its room; the options fill what is left and wrap there.
+                let mut play = false;
+                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 58.0), Layout::right_to_left(Align::Center), |ui| {
+                    let player = egui::Button::new(RichText::new("▶  Abrir reproductor").color(Color32::WHITE))
+                        .fill(PLAYER)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(12)
+                        .min_size(Vec2::new(170.0, 40.0));
+                    if ui.add(player).on_hover_text("Abre tu reproductor de música con la última canción descargada").clicked() {
+                        play = true;
                     }
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            pill(ui, "🎵  MP3 · mejor calidad (VBR 0)", ACCENT2);
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Guardar en").color(MUTED));
+                            let shown = shorten(&self.cfg.out_dir.display().to_string(), 46);
+                            ui.label(RichText::new(format!("📁 {shown}")).color(TEXT))
+                                .on_hover_text(self.cfg.out_dir.display().to_string());
+                            if ui.small_button("Cambiar…").clicked() {
+                                if let Some(d) = rfd::FileDialog::new().set_directory(&self.cfg.out_dir).pick_folder() {
+                                    self.cfg.out_dir = d;
+                                    save_config(&self.cfg);
+                                }
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.checkbox(&mut self.cfg.embed_meta, "Agregar portada y datos de la canción").changed() {
+                                save_config(&self.cfg);
+                            }
+                            ui.add_space(12.0);
+                            if ui
+                                .checkbox(&mut self.cfg.whole_playlist, "Si el enlace es una lista, bajarla completa")
+                                .changed()
+                            {
+                                save_config(&self.cfg);
+                            }
+                        });
+                    });
                 });
-                ui.horizontal_wrapped(|ui| {
-                    if ui.checkbox(&mut self.cfg.embed_meta, "Agregar portada y datos de la canción").changed() {
-                        save_config(&self.cfg);
-                    }
-                    ui.add_space(12.0);
-                    if ui
-                        .checkbox(&mut self.cfg.whole_playlist, "Si el enlace es una lista, bajarla completa")
-                        .changed()
-                    {
-                        save_config(&self.cfg);
-                    }
-                });
+                if play {
+                    self.open_player();
+                }
             });
     }
 
@@ -912,7 +950,7 @@ fn looks_like_link(s: &str) -> bool {
     l.starts_with("http://") || l.starts_with("https://") || l.starts_with("www.") || l.starts_with("youtu.be/") || l.starts_with("youtube.com/") || l.starts_with("music.youtube.com/")
 }
 
-/// The system's file browser for this platform.
+/// The program that opens a folder, or a file with its default app, on this platform.
 const FILE_BROWSER: &str = if cfg!(windows) {
     "explorer"
 } else if cfg!(target_os = "macos") {
@@ -956,6 +994,46 @@ fn select_file(f: &Path) {
     #[cfg(not(any(windows, target_os = "macos")))]
     cmd.arg(f.parent().unwrap_or(f));
     let _ = cmd.spawn();
+}
+
+/// The MP3 of `dir` that was written last (subfolders are not searched).
+fn newest_song(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp3")))
+        .filter_map(|p| {
+            let m = std::fs::metadata(&p).ok().filter(|m| m.is_file())?;
+            Some((m.modified().ok()?, p))
+        })
+        .max_by_key(|(written, _)| *written)
+        .map(|(_, p)| p)
+}
+
+/// What Explorer is told to open `f`, to be passed as-is (`raw_arg`). Explorer
+/// separates its options with commas, so the path always goes in quotes
+/// (`Command::arg` only adds them to a path with spaces).
+#[cfg(any(windows, test))]
+fn explorer_open_arg(f: &Path) -> std::ffi::OsString {
+    let mut a = std::ffi::OsString::from("\"");
+    a.push(f);
+    a.push("\"");
+    a
+}
+
+/// Opens `f` with the app the system uses for it: for a song, the music player.
+/// Returns whether the system's opener could be started.
+fn open_with_default_app(f: &Path) -> bool {
+    let mut cmd = std::process::Command::new(FILE_BROWSER);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(explorer_open_arg(f));
+    }
+    #[cfg(not(windows))]
+    cmd.arg(f);
+    cmd.spawn().is_ok()
 }
 
 /// App logo (generated from branding/Cuikani-logo.png), 256×256 RGBA.
@@ -1005,5 +1083,31 @@ mod tests {
     fn explorer_gets_only_the_path_in_quotes() {
         let a = explorer_select_arg(Path::new(r"D:\Youtube Music\BAD TIMES (Long Version).mp3"));
         assert_eq!(a, std::ffi::OsString::from(r#"/select,"D:\Youtube Music\BAD TIMES (Long Version).mp3""#));
+    }
+
+    /// A song's name can have commas and no spaces: it still goes in quotes.
+    #[test]
+    fn explorer_opens_a_song_with_its_path_in_quotes() {
+        let a = explorer_open_arg(Path::new(r"D:\Musica\Hola,Mundo.mp3"));
+        assert_eq!(a, std::ffi::OsString::from(r#""D:\Musica\Hola,Mundo.mp3""#));
+    }
+
+    #[test]
+    fn newest_song_is_the_mp3_written_last() {
+        let dir = std::env::temp_dir().join(format!("cuikani-songs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A folder is never a song, whatever its name and however new it is.
+        std::fs::create_dir_all(dir.join("carpeta.mp3")).unwrap();
+        assert_eq!(newest_song(&dir), None);
+
+        let day = std::time::Duration::from_secs(86_400);
+        let now = std::time::SystemTime::now();
+        for (name, days_old) in [("vieja.mp3", 3), ("nueva.MP3", 2), ("notas.txt", 1)] {
+            let p = dir.join(name);
+            std::fs::write(&p, b"x").unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(now - day * days_old).unwrap();
+        }
+        assert_eq!(newest_song(&dir), Some(dir.join("nueva.MP3")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
