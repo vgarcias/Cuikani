@@ -926,6 +926,17 @@ fn open_folder(dir: &Path) {
     let _ = std::process::Command::new(FILE_BROWSER).arg(dir).spawn();
 }
 
+/// What Explorer is told to show `f` selected, to be passed as-is (`raw_arg`).
+/// Only the path goes in quotes: with the whole argument quoted, which is what
+/// `Command::arg` does for a path with spaces, Explorer opens Documents instead.
+#[cfg(any(windows, test))]
+fn explorer_select_arg(f: &Path) -> std::ffi::OsString {
+    let mut a = std::ffi::OsString::from("/select,\"");
+    a.push(f);
+    a.push("\"");
+    a
+}
+
 /// Shows the file selected in its folder (only the folder on Linux).
 fn select_file(f: &Path) {
     if !f.exists() {
@@ -935,13 +946,15 @@ fn select_file(f: &Path) {
         return;
     }
     let mut cmd = std::process::Command::new(FILE_BROWSER);
-    if cfg!(windows) {
-        cmd.arg(format!("/select,{}", f.display()));
-    } else if cfg!(target_os = "macos") {
-        cmd.arg("-R").arg(f);
-    } else {
-        cmd.arg(f.parent().unwrap_or(f));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(explorer_select_arg(f));
     }
+    #[cfg(target_os = "macos")]
+    cmd.arg("-R").arg(f);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    cmd.arg(f.parent().unwrap_or(f));
     let _ = cmd.spawn();
 }
 
@@ -980,4 +993,17 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("Cuikani", options, Box::new(move |cc| Ok(Box::new(App::new(cc, screenshot)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Explorer opens Documents instead of the song's folder when the whole
+    /// `/select,…` argument is in quotes; only the path may be quoted.
+    #[test]
+    fn explorer_gets_only_the_path_in_quotes() {
+        let a = explorer_select_arg(Path::new(r"D:\Youtube Music\BAD TIMES (Long Version).mp3"));
+        assert_eq!(a, std::ffi::OsString::from(r#"/select,"D:\Youtube Music\BAD TIMES (Long Version).mp3""#));
+    }
 }
