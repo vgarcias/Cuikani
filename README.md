@@ -51,6 +51,10 @@ Ver [app/MECHANICS.md](app/MECHANICS.md) para los argumentos exactos que se pasa
 
 Descarga solo contenido que tengas derecho a descargar y respeta los términos de servicio de YouTube y los derechos de autor.
 
+## Solicitar cambios
+
+Este repositorio no acepta pull requests. Cualquier cambio, corrección o mejora debe solicitarse mediante un *issue*: [Abrir un issue](https://github.com/vgarcias/Cuikani/issues/new).
+
 ## Licencia
 
 [MIT](LICENSE)
