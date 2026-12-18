@@ -8,10 +8,17 @@
 
 use crate::engine;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+static SETUP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NEXT_PART_ID: AtomicU64 = AtomicU64::new(1);
 
 const YTDLP_RELEASE: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
 #[cfg(windows)]
@@ -73,34 +80,80 @@ pub struct Status {
 
 pub type Shared = Arc<Mutex<Status>>;
 
+fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn set(st: &Shared, repaint: &dyn Fn(), f: impl FnOnce(&mut Status)) {
-    f(&mut st.lock().unwrap());
+    f(&mut lock_unpoison(st));
     repaint();
+}
+
+struct ActiveRunGuard;
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        SETUP_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+struct StatusGuard<'a> {
+    st: &'a Shared,
+    repaint: &'a dyn Fn(),
+    done: bool,
+}
+
+impl Drop for StatusGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            set(self.st, self.repaint, |s| {
+                s.running = false;
+                s.finished = true;
+                s.fraction = None;
+                s.message.clear();
+                s.note = Some(Err("Error interno al preparar los motores.".into()));
+            });
+        }
+    }
 }
 
 /// Checks and prepares the engines. Runs on its own thread.
 pub fn run(preferred: Option<PathBuf>, st: Shared, repaint: impl Fn()) {
     let repaint: &dyn Fn() = &repaint;
+    if SETUP_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let _active_guard = ActiveRunGuard;
+    let mut status_guard = StatusGuard { st: &st, repaint, done: false };
+
     set(&st, repaint, |s| {
         *s = Status { running: true, message: "Revisando el motor…".into(), ..Default::default() };
     });
     let tools = engine::find_tools(preferred.as_deref());
     let dir = engine::managed_dir();
+    let http = agent();
     let mut problems: Vec<String> = Vec::new();
     let mut note: Option<String> = None;
+    let add_note = |note: &mut Option<String>, msg: String| {
+        if !msg.trim().is_empty() {
+            *note = Some(note.take().map_or(msg.clone(), |n| format!("{n} · {msg}")));
+        }
+    };
 
     match (&tools.ytdlp, &dir) {
         (Some(y), _) => {
             set(&st, repaint, |s| s.message = "Buscando actualizaciones de yt-dlp…".into());
             match engine::self_update(y) {
-                Ok(m) => note = Some(m),
+                Ok(m) => add_note(&mut note, m),
                 // Not fatal: the installed copy still works (e.g. it came from winget).
-                Err(m) => note = Some(format!("yt-dlp no se pudo actualizar: {m}")),
+                Err(m) => add_note(&mut note, format!("yt-dlp no se pudo actualizar: {m}")),
             }
         }
         (None, Some(d)) => {
-            match install_ytdlp(d, &st, repaint) {
-                Ok(()) => note = Some("Motor descargado".into()),
+            match install_ytdlp(&http, d, &st, repaint) {
+                Ok(()) => add_note(&mut note, "Motor descargado".into()),
                 Err(e) => problems.push(format!("No se pudo descargar yt-dlp: {e}")),
             }
         }
@@ -118,27 +171,37 @@ pub fn run(preferred: Option<PathBuf>, st: Shared, repaint: impl Fn()) {
         for (e, found) in engines {
             let last = read_marker(&m.join(e.sub)).1;
             let Some(action) = plan(found, &m.join(e.sub).join(e.main), last, now, e.check_every_days) else { continue };
-            let add = |note: &mut Option<String>, msg: String| {
-                *note = Some(note.take().map_or(msg.clone(), |n| format!("{n} · {msg}")));
-            };
-            match (action, prepare_zip(e, m, action, &st, repaint)) {
+            match (action, prepare_zip(&http, e, m, action, &st, repaint)) {
                 (_, Ok(false)) => {}
-                (Action::Install, Ok(true)) => add(&mut note, format!("{} descargado", e.label)),
-                (Action::Update, Ok(true)) => add(&mut note, format!("{} actualizado", e.label)),
+                (Action::Install, Ok(true)) => add_note(&mut note, format!("{} descargado", e.label)),
+                (Action::Update, Ok(true)) => add_note(&mut note, format!("{} actualizado", e.label)),
                 // The old copy is still there and works.
-                (Action::Update, Err(err)) => add(&mut note, format!("{} no se pudo actualizar: {err}", e.label)),
-                (Action::Install, Err(err)) if e.optional => add(&mut note, format!("No se pudo descargar {}: {err}", e.label)),
+                (Action::Update, Err(err)) => add_note(&mut note, format!("{} no se pudo actualizar: {err}", e.label)),
+                (Action::Install, Err(err)) if e.optional => add_note(&mut note, format!("No se pudo descargar {}: {err}", e.label)),
                 (Action::Install, Err(err)) => problems.push(format!("No se pudo descargar {}: {err}", e.label)),
             }
         }
+    } else if cfg!(windows) && tools.ffmpeg.is_none() {
+        problems.push("No se encontró la carpeta de datos del usuario para ffmpeg".into());
     }
 
+    let final_note = if problems.is_empty() {
+        note.map(Ok)
+    } else {
+        let mut msg = problems.join(" · ");
+        if let Some(n) = note {
+            msg = format!("{msg} · {n}");
+        }
+        Some(Err(msg))
+    };
+
+    status_guard.done = true;
     set(&st, repaint, |s| {
         s.running = false;
         s.finished = true;
         s.fraction = None;
         s.message.clear();
-        s.note = if problems.is_empty() { note.map(Ok) } else { Some(Err(problems.join(" · "))) };
+        s.note = final_note;
     });
 }
 
@@ -147,13 +210,17 @@ fn agent() -> ureq::Agent {
         .user_agent("Cuikani")
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_recv_body(Some(Duration::from_secs(300)))
         .build()
         .into()
 }
 
-/// Download link and SHA-256 (lowercase hex) of one file of a GitHub release.
-fn asset(release_api: &str, name: &str, sums_name: &str) -> Result<(String, String), String> {
-    let a = agent();
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Download link, SHA-256 (lowercase hex), and optional size of one file of a GitHub release.
+fn asset(a: &ureq::Agent, release_api: &str, name: &str, sums_name: &str) -> Result<(String, String, Option<u64>), String> {
     let text = a
         .get(release_api)
         .header("Accept", "application/vnd.github+json")
@@ -167,15 +234,20 @@ fn asset(release_api: &str, name: &str, sums_name: &str) -> Result<(String, Stri
     let find = |n: &str| assets.iter().find(|x| x["name"].as_str() == Some(n));
     let file = find(name).ok_or_else(|| format!("no está {name} en la versión publicada"))?;
     let url = file["browser_download_url"].as_str().ok_or("falta el enlace")?.to_string();
+    let size = file["size"].as_u64().filter(|&s| s > 0);
     // GitHub's own digest for the file; otherwise the release's checksum list.
-    if let Some(d) = file["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")) {
-        return Ok((url, d.to_lowercase()));
+    if let Some(d) = file["digest"]
+        .as_str()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|d| is_sha256_hex(d))
+    {
+        return Ok((url, d.to_ascii_lowercase(), size));
     }
     let sums = find(sums_name).ok_or("la versión no publica sumas SHA-256")?;
     let sums_url = sums["browser_download_url"].as_str().ok_or("falta el enlace")?;
     let list = a.get(sums_url).call().map_err(|e| e.to_string())?.body_mut().read_to_string().map_err(|e| e.to_string())?;
     let sha = sum_for(&list, name).ok_or_else(|| format!("{name} no aparece en {sums_name}"))?;
-    Ok((url, sha))
+    Ok((url, sha, size))
 }
 
 /// Finds `name` in a `sha256sum` list (`<hex>  <name>` or `<hex> *<name>`).
@@ -184,7 +256,7 @@ fn sum_for(list: &str, name: &str) -> Option<String> {
         let mut it = l.split_whitespace();
         let hex = it.next()?;
         let file = it.next()?.trim_start_matches('*');
-        (file == name && hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| hex.to_lowercase())
+        (file == name && is_sha256_hex(hex)).then(|| hex.to_lowercase())
     })
 }
 
@@ -192,16 +264,44 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn file_sha256(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hex(&hasher.finalize()))
+}
+
 /// Downloads `url` to `dest`, showing progress, and keeps it only if its SHA-256 matches.
-fn download(url: &str, dest: &Path, sha: &str, label: &str, st: &Shared, repaint: &dyn Fn()) -> Result<(), String> {
+fn download(
+    a: &ureq::Agent,
+    url: &str,
+    dest: &Path,
+    sha: &str,
+    expected_size: Option<u64>,
+    label: &str,
+    st: &Shared,
+    repaint: &dyn Fn(),
+) -> Result<(), String> {
     set(st, repaint, |s| {
         s.message = format!("{label}…");
-        s.fraction = Some(0.0);
+        s.fraction = None;
     });
-    let mut resp = agent().get(url).call().map_err(|e| e.to_string())?;
-    let total = resp.body().content_length();
+    let mut resp = a.get(url).call().map_err(|e| e.to_string())?;
+    let total = resp.body().content_length().or(expected_size);
+    let max_bytes = expected_size.unwrap_or(MAX_DOWNLOAD_BYTES).min(MAX_DOWNLOAD_BYTES).max(1);
     let mut reader = resp.body_mut().as_reader();
-    let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     let mut done: u64 = 0;
@@ -212,14 +312,18 @@ fn download(url: &str, dest: &Path, sha: &str, label: &str, st: &Shared, repaint
             if n == 0 {
                 break;
             }
+            done = done.saturating_add(n as u64);
+            if done > max_bytes {
+                return Err("el archivo descargado supera el tamaño esperado".into());
+            }
             hasher.update(&buf[..n]);
             file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-            done += n as u64;
             if let Some(t) = total.filter(|t| *t > 0) {
-                let pct = (done * 100 / t) as u32;
+                let pct = ((done.min(t) * 100) / t) as u32;
                 if pct != shown {
                     shown = pct;
-                    set(st, repaint, |s| s.fraction = Some(done as f32 / t as f32));
+                    let frac = (done as f32 / t as f32).clamp(0.0, 1.0);
+                    set(st, repaint, |s| s.fraction = Some(frac));
                 }
             }
         }
@@ -237,21 +341,29 @@ fn download(url: &str, dest: &Path, sha: &str, label: &str, st: &Shared, repaint
     result
 }
 
-/// Temporary name next to the final file, unique to this process.
+/// Temporary name next to the final file, unique to this process and call.
 fn part(path: &Path) -> PathBuf {
+    let seq = NEXT_PART_ID.fetch_add(1, Ordering::Relaxed);
     let mut s = path.as_os_str().to_owned();
-    s.push(format!(".{}.part", std::process::id()));
+    s.push(format!(".{}.{seq}.part", std::process::id()));
     PathBuf::from(s)
 }
 
-fn install_ytdlp(dir: &Path, st: &Shared, repaint: &dyn Fn()) -> Result<(), String> {
+fn install_ytdlp(a: &ureq::Agent, dir: &Path, st: &Shared, repaint: &dyn Fn()) -> Result<(), String> {
     set(st, repaint, |s| s.message = "Buscando yt-dlp…".into());
-    let (url, sha) = asset(YTDLP_RELEASE, YTDLP_ASSET, YTDLP_SUMS)?;
+    let (url, sha, size) = asset(a, YTDLP_RELEASE, YTDLP_ASSET, YTDLP_SUMS)?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let target = dir.join(engine::exe_name("yt-dlp"));
     let tmp = part(&target);
-    download(&url, &tmp, &sha, "Descargando yt-dlp", st, repaint)?;
-    make_runnable(&tmp).and_then(|_| std::fs::rename(&tmp, &target)).map_err(|e| {
+    download(a, &url, &tmp, &sha, size, "Descargando yt-dlp", st, repaint)?;
+    set(st, repaint, |s| s.fraction = None);
+    let res = make_runnable(&tmp).and_then(|_| {
+        if target.exists() {
+            let _ = std::fs::remove_file(&target);
+        }
+        std::fs::rename(&tmp, &target)
+    });
+    res.map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
     })
@@ -264,9 +376,10 @@ fn ffmpeg_wanted(p: &Path) -> bool {
     in_bin && (l == "ffmpeg.exe" || l == "ffprobe.exe" || l.ends_with(".dll"))
 }
 
-/// The deno zip holds just `deno.exe` at its root.
+/// The deno zip holds just `deno.exe` at its root (or `./deno.exe`).
 fn deno_wanted(p: &Path) -> bool {
-    p.parent().is_some_and(|d| d.as_os_str().is_empty())
+    let only_cur_parent = p.parent().is_none_or(|d| d.components().all(|c| matches!(c, Component::CurDir)));
+    only_cur_parent
         && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(engine::exe_name("deno")))
 }
 
@@ -320,18 +433,42 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// (sha256 of the installed asset, last check in Unix seconds).
-fn read_marker(dir: &Path) -> (Option<String>, u64) {
+/// (sha256 of the installed asset, last check in Unix seconds, optional bin sha256).
+fn read_marker_full(dir: &Path) -> (Option<String>, u64, Option<String>) {
     let v: serde_json::Value = std::fs::read_to_string(dir.join(MARKER))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    (v["sha256"].as_str().map(str::to_string), v["checked"].as_u64().unwrap_or(0))
+    (
+        v["sha256"].as_str().map(str::to_string),
+        v["checked"].as_u64().unwrap_or(0),
+        v["bin_sha256"].as_str().map(str::to_string),
+    )
 }
 
+/// (sha256 of the installed asset, last check in Unix seconds).
+fn read_marker(dir: &Path) -> (Option<String>, u64) {
+    let (sha, checked, _) = read_marker_full(dir);
+    (sha, checked)
+}
+
+fn write_marker_with_bin(dir: &Path, sha: &str, checked: u64, bin_sha: Option<&str>) -> std::io::Result<()> {
+    let v = match bin_sha {
+        Some(b) => serde_json::json!({ "sha256": sha, "checked": checked, "bin_sha256": b }),
+        None => serde_json::json!({ "sha256": sha, "checked": checked }),
+    };
+    let tmp = part(&dir.join(MARKER));
+    std::fs::write(&tmp, v.to_string())?;
+    if let Err(e) = std::fs::rename(&tmp, dir.join(MARKER)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn write_marker(dir: &Path, sha: &str, checked: u64) {
-    let v = serde_json::json!({ "sha256": sha, "checked": checked });
-    let _ = std::fs::write(dir.join(MARKER), v.to_string());
+    let _ = write_marker_with_bin(dir, sha, checked, None);
 }
 
 /// True when the last check is older than `days` (or never happened).
@@ -345,18 +482,23 @@ enum Action {
     Update,
 }
 
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    norm(a) == norm(b)
+}
+
 /// Decides what to do with one zip engine at start-up. `found` is where the app found
 /// it (if anywhere). Copies the person put elsewhere themselves are never touched.
 fn plan(found: Option<&Path>, managed_main: &Path, last_checked: u64, now: u64, days: u64) -> Option<Action> {
     match found {
         None => Some(Action::Install),
-        Some(p) if p == managed_main => due(last_checked, now, days).then_some(Action::Update),
+        Some(p) if same_path(p, managed_main) => due(last_checked, now, days).then_some(Action::Update),
         Some(_) => None,
     }
 }
 
 /// Installs or updates one zip engine. Ok(true) when new files were put in place.
-fn prepare_zip(e: &ZipEngine, managed: &Path, action: Action, st: &Shared, repaint: &dyn Fn()) -> Result<bool, String> {
+fn prepare_zip(a: &ureq::Agent, e: &ZipEngine, managed: &Path, action: Action, st: &Shared, repaint: &dyn Fn()) -> Result<bool, String> {
     let final_dir = managed.join(e.sub);
     set(st, repaint, |s| {
         s.message = match action {
@@ -365,18 +507,36 @@ fn prepare_zip(e: &ZipEngine, managed: &Path, action: Action, st: &Shared, repai
         };
         s.fraction = None;
     });
-    let (url, sha) = asset(e.release, e.asset, e.sums)?;
-    if action == Action::Update && read_marker(&final_dir).0.as_deref() == Some(sha.as_str()) {
-        write_marker(&final_dir, &sha, now_secs());
+    let (url, sha, size) = asset(a, e.release, e.asset, e.sums)?;
+    let (saved_sha, _, saved_bin_sha) = read_marker_full(&final_dir);
+    let main_bin = final_dir.join(e.main);
+    let intact = main_bin.is_file()
+        && match saved_bin_sha {
+            Some(ref expected_bin) => file_sha256(&main_bin).as_deref() == Some(expected_bin.as_str()),
+            None => true,
+        };
+    if action == Action::Update && intact && saved_sha.as_deref() == Some(sha.as_str()) {
+        let bin_sha = saved_bin_sha.or_else(|| file_sha256(&main_bin));
+        write_marker_with_bin(&final_dir, &sha, now_secs(), bin_sha.as_deref()).map_err(|err| err.to_string())?;
         return Ok(false);
     }
-    install_zip(e, managed, &url, &sha, action, st, repaint)?;
+    install_zip(a, e, managed, &url, &sha, size, action, st, repaint)?;
     Ok(true)
 }
 
 /// Unpacks into a fresh folder and swaps it in whole, so a failed or half-done
 /// update never mixes files and the old copy keeps working.
-fn install_zip(e: &ZipEngine, managed: &Path, url: &str, sha: &str, action: Action, st: &Shared, repaint: &dyn Fn()) -> Result<(), String> {
+fn install_zip(
+    a: &ureq::Agent,
+    e: &ZipEngine,
+    managed: &Path,
+    url: &str,
+    sha: &str,
+    size: Option<u64>,
+    action: Action,
+    st: &Shared,
+    repaint: &dyn Fn(),
+) -> Result<(), String> {
     let pid = std::process::id();
     let final_dir = managed.join(e.sub);
     let new_dir = managed.join(format!("{}.new.{pid}", e.sub));
@@ -386,13 +546,14 @@ fn install_zip(e: &ZipEngine, managed: &Path, url: &str, sha: &str, action: Acti
     let verb = if action == Action::Install { "Descargando" } else { "Actualizando" };
     let zip_path = part(&managed.join(e.asset));
     let result = (|| -> Result<(), String> {
-        download(url, &zip_path, sha, &format!("{verb} {}", e.label), st, repaint)?;
+        download(a, url, &zip_path, sha, size, &format!("{verb} {}", e.label), st, repaint)?;
         set(st, repaint, |s| {
             s.message = format!("Instalando {}…", e.label);
             s.fraction = None;
         });
         extract(&zip_path, &new_dir, e)?;
-        write_marker(&new_dir, sha, now_secs());
+        let bin_sha = file_sha256(&new_dir.join(e.main));
+        write_marker_with_bin(&new_dir, sha, now_secs(), bin_sha.as_deref()).map_err(|err| err.to_string())?;
         if final_dir.exists() {
             std::fs::rename(&final_dir, &old_dir)
                 .map_err(|err| format!("{} está en uso, se actualizará la próxima vez ({err})", e.label))?;
@@ -411,16 +572,40 @@ fn install_zip(e: &ZipEngine, managed: &Path, url: &str, sha: &str, action: Acti
     result
 }
 
-/// Removes folders a closed or crashed run left half-done (`<name>.new.<pid>`, `.old.`).
+/// Restores an interrupted swap if `final_dir` is missing and `.old.` exists, then
+/// removes leftover `.new.` / `.old.` directories and stale `.part` files.
 fn clean_leftovers(managed: &Path) {
-    let Ok(rd) = std::fs::read_dir(managed) else { return };
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let leftover = [FFMPEG.sub, DENO.sub].iter().any(|s| {
-            name.starts_with(&format!("{s}.new.")) || name.starts_with(&format!("{s}.old."))
-        });
-        if leftover && entry.path().is_dir() {
-            let _ = std::fs::remove_dir_all(entry.path());
+    let pid_seg = std::process::id().to_string();
+    for sub in [FFMPEG.sub, DENO.sub] {
+        let sub_dir = managed.join(sub);
+        if !sub_dir.exists() {
+            if let Ok(rd) = std::fs::read_dir(managed) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with(&format!("{sub}.old.")) && entry.path().is_dir() {
+                        if std::fs::rename(entry.path(), &sub_dir).is_ok() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(managed) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let leftover = [FFMPEG.sub, DENO.sub].iter().any(|s| {
+                name.starts_with(&format!("{s}.new.")) || name.starts_with(&format!("{s}.old."))
+            });
+            if leftover && path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else if name.ends_with(".part")
+                && path.is_file()
+                && !name.split('.').any(|seg| seg == pid_seg)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 }
@@ -431,6 +616,8 @@ fn extract(zip_path: &Path, dir: &Path, e: &ZipEngine) -> Result<(), String> {
     // Wanted files keyed by their bare file name (never a path from the archive,
     // so nothing can be written outside `dir`).
     let mut picked: Vec<(usize, String)> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut total_uncompressed: u64 = 0;
     for i in 0..zip.len() {
         let entry = zip.by_index(i).map_err(|e| e.to_string())?;
         if !entry.is_file() {
@@ -439,17 +626,29 @@ fn extract(zip_path: &Path, dir: &Path, e: &ZipEngine) -> Result<(), String> {
         let Some(p) = entry.enclosed_name() else { continue };
         let Some(name) = p.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
         if (e.wanted)(&p) {
-            picked.push((i, name));
+            total_uncompressed = total_uncompressed.saturating_add(entry.size());
+            if total_uncompressed > MAX_EXTRACT_BYTES {
+                return Err(format!("el archivo comprimido de {} excede el tamaño permitido", e.label));
+            }
+            if seen_names.insert(name.to_ascii_lowercase()) {
+                picked.push((i, name));
+            }
         }
     }
     if !picked.iter().any(|(_, n)| n.eq_ignore_ascii_case(e.main)) {
         return Err(format!("el paquete de {} no trae {}", e.label, e.main));
     }
+    let mut copied_bytes: u64 = 0;
     for (i, name) in picked {
-        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        let entry = zip.by_index(i).map_err(|e| e.to_string())?;
         let copy = (|| -> std::io::Result<()> {
+            let mut limited = entry.take(MAX_EXTRACT_BYTES.saturating_sub(copied_bytes) + 1);
             let mut out = std::fs::File::create(dir.join(&name))?;
-            std::io::copy(&mut entry, &mut out)?;
+            let n = std::io::copy(&mut limited, &mut out)?;
+            copied_bytes = copied_bytes.saturating_add(n);
+            if copied_bytes > MAX_EXTRACT_BYTES {
+                return Err(std::io::Error::other("tamaño descomprimido excedido"));
+            }
             out.flush()?;
             drop(out);
             make_runnable(&dir.join(&name))
@@ -478,7 +677,23 @@ mod tests {
         assert!(!w("ff-win64/bin/ffplay.exe") && !w("ff-win64/doc/readme.txt") && !w("ff-win64/lib/x.dll"));
         let deno = engine::exe_name("deno");
         assert!(deno_wanted(Path::new(deno)));
+        assert!(deno_wanted(&Path::new(".").join(deno)));
         assert!(!deno_wanted(&Path::new("sub").join(deno)) && !deno_wanted(Path::new("other.exe")));
+    }
+
+    #[test]
+    fn clean_leftovers_restores_old_when_final_missing() {
+        let dir = std::env::temp_dir().join(format!("cuikani-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let old_deno = dir.join("deno.old.99999");
+        std::fs::create_dir_all(&old_deno).unwrap();
+        std::fs::write(old_deno.join("keep.txt"), b"ok").unwrap();
+        std::fs::write(dir.join("stale.99999.1.part"), b"part").unwrap();
+        clean_leftovers(&dir);
+        assert!(dir.join("deno").join("keep.txt").is_file());
+        assert!(!old_deno.exists());
+        assert!(!dir.join("stale.99999.1.part").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Real downloads into a throw-away LOCALAPPDATA:

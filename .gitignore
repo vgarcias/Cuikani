@@ -22,9 +22,10 @@
 /reference/
 /investigation.cany/
 
-# Bocetos de marca: solo se versiona el logo fuente
+# Bocetos de marca: solo se versionan el logo fuente y la paleta
 /branding/*
 !/branding/Cuikani-logo.png
+!/branding/paleta-de-colores---cuikani-ui.md
 
 # Ejecutables descargados para probar
 /portable/

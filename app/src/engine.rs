@@ -1,9 +1,14 @@
 //! Runs the yt-dlp engine for one link and turns its output into progress updates.
 //! The options come from app/MECHANICS.md (read from yt-dlp 2026.08.19).
 
-use std::io::{BufRead, BufReader, Read};
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::io::{Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -31,9 +36,15 @@ pub enum Update {
     Log(String),
 }
 
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+const MAX_LINE_BYTES: usize = 64 * 1024;
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub struct Tools {
     pub ytdlp: Option<PathBuf>,
     pub ffmpeg: Option<PathBuf>,
+    pub ffprobe: Option<PathBuf>,
     /// JavaScript runtime yt-dlp needs for YouTube's player code.
     pub deno: Option<PathBuf>,
 }
@@ -71,34 +82,61 @@ pub fn managed_dir() -> Option<PathBuf> {
 /// Folders to look in for yt-dlp and ffmpeg, best first.
 fn candidate_dirs(preferred: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            dirs.push(p);
+        }
+    };
     if let Some(p) = preferred {
-        dirs.push(p.to_path_buf());
+        push(p.to_path_buf());
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
-            dirs.push(d.to_path_buf());
-            dirs.push(d.join("bin"));
+            push(d.to_path_buf());
+            push(d.join("bin"));
         }
     }
     if let Some(m) = managed_dir() {
-        dirs.push(m.join("ffmpeg"));
-        dirs.push(m.join("deno"));
-        dirs.push(m);
+        push(m.join("ffmpeg"));
+        push(m.join("deno"));
+        push(m);
     }
     // No working folder or fixed shared folders here: another user could plant an
     // exe there and the app runs it at start-up (`--version`).
     if let Some(path) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path));
+        for p in std::env::split_paths(&path) {
+            if p.is_absolute() {
+                push(p);
+            }
+        }
     }
     // Apps opened from Finder get a short PATH without Homebrew's folders.
     #[cfg(target_os = "macos")]
-    dirs.extend([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
+    for p in [PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")] {
+        push(p);
+    }
     dirs
+}
+
+fn is_executable(p: &Path) -> bool {
+    if !p.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 pub fn find_tools(preferred: Option<&Path>) -> Tools {
     let dirs = candidate_dirs(preferred);
-    let ytdlp = dirs.iter().map(|d| d.join(exe_name("yt-dlp"))).find(|p| p.is_file());
+    let ytdlp = dirs.iter().map(|d| d.join(exe_name("yt-dlp"))).find(|p| is_executable(p));
     // ffmpeg next to yt-dlp first, then anywhere else.
     let mut ff_dirs: Vec<PathBuf> = Vec::new();
     if let Some(y) = &ytdlp {
@@ -107,9 +145,46 @@ pub fn find_tools(preferred: Option<&Path>) -> Tools {
         }
     }
     ff_dirs.extend(dirs);
-    let ffmpeg = ff_dirs.iter().map(|d| d.join(exe_name("ffmpeg"))).find(|p| p.is_file());
-    let deno = ff_dirs.iter().map(|d| d.join(exe_name("deno"))).find(|p| p.is_file());
-    Tools { ytdlp, ffmpeg, deno }
+    let ffmpeg = ff_dirs.iter().map(|d| d.join(exe_name("ffmpeg"))).find(|p| is_executable(p));
+    let ffprobe = ff_dirs.iter().map(|d| d.join(exe_name("ffprobe"))).find(|p| is_executable(p));
+    let deno = ff_dirs.iter().map(|d| d.join(exe_name("deno"))).find(|p| is_executable(p));
+    Tools { ytdlp, ffmpeg, ffprobe, deno }
+}
+
+/// Ensures a spawned child process is killed and reaped on drop (e.g. panic or early return).
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn take(&mut self) -> Option<Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus, String> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("tiempo de espera agotado ({} s)", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 fn base_command(ytdlp: &Path) -> Command {
@@ -122,25 +197,53 @@ fn base_command(ytdlp: &Path) -> Command {
 
 /// `yt-dlp --version`
 pub fn version(ytdlp: &Path) -> Option<String> {
-    let out = base_command(ytdlp).arg("--version").stdin(Stdio::null()).output().ok()?;
-    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!v.is_empty()).then_some(v)
+    let mut child = base_command(ytdlp)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut guard = ChildGuard(Some(child));
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.by_ref().take(4096).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).trim().to_string()
+    });
+    let mut child = guard.take()?;
+    let status = wait_with_timeout(&mut child, VERSION_TIMEOUT).ok()?;
+    let v = out_thread.join().ok()?;
+    (status.success() && !v.is_empty()).then_some(v)
 }
 
 /// `yt-dlp -U`: returns the engine's own message.
 pub fn self_update(ytdlp: &Path) -> Result<String, String> {
-    let out = base_command(ytdlp)
+    let child = base_command(ytdlp)
         .arg("-U")
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| e.to_string())?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let last = text.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").to_string();
-    if out.status.success() { Ok(last) } else { Err(last) }
+    let mut guard = ChildGuard(Some(child));
+    let mut stdout = guard.0.as_mut().and_then(|c| c.stdout.take()).expect("stdout");
+    let mut stderr = guard.0.as_mut().and_then(|c| c.stderr.take()).expect("stderr");
+    let out_thread = std::thread::spawn(move || read_capped(&mut stdout, MAX_STDERR_BYTES));
+    let err_thread = std::thread::spawn(move || read_capped(&mut stderr, MAX_STDERR_BYTES));
+    let mut child = guard.take().expect("child");
+    let status = wait_with_timeout(&mut child, UPDATE_TIMEOUT)?;
+    let out_text = out_thread.join().unwrap_or_default();
+    let err_text = err_thread.join().unwrap_or_default();
+    let text = format!("{out_text}{err_text}");
+    let last = text.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").trim().to_string();
+    if status.success() {
+        Ok(if last.is_empty() { "yt-dlp actualizado".into() } else { last })
+    } else if last.is_empty() {
+        Err(format!("yt-dlp -U terminó con código {}", status.code().unwrap_or(-1)))
+    } else {
+        Err(last)
+    }
 }
 
 pub struct Request<'a> {
@@ -153,9 +256,9 @@ pub struct Request<'a> {
     pub whole_playlist: bool,
 }
 
-/// The exact arguments given to yt-dlp (see MECHANICS.md).
-pub fn arguments(req: &Request) -> Vec<String> {
-    let mut a: Vec<String> = vec![
+/// The exact arguments given to yt-dlp (see MECHANICS.md), preserving OS paths.
+pub fn arguments_os(req: &Request) -> Vec<OsString> {
+    let mut a: Vec<OsString> = vec![
         "-f".into(), FORMAT.into(),
         "-x".into(),
         "--audio-format".into(), AUDIO_FORMAT.into(),
@@ -166,14 +269,17 @@ pub fn arguments(req: &Request) -> Vec<String> {
     }
     a.push(if req.whole_playlist { "--yes-playlist".into() } else { "--no-playlist".into() });
     a.extend([
-        "-P".into(), req.out_dir.to_string_lossy().into_owned(),
+        "-P".into(), req.out_dir.as_os_str().to_owned(),
         "-o".into(), OUTPUT_TEMPLATE.into(),
     ]);
     if let Some(ff) = req.ffmpeg {
-        a.extend(["--ffmpeg-location".into(), ff.to_string_lossy().into_owned()]);
+        let loc = ff.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(ff);
+        a.extend(["--ffmpeg-location".into(), loc.as_os_str().to_owned()]);
     }
     if let Some(d) = req.deno {
-        a.extend(["--js-runtimes".into(), format!("deno:{}", d.to_string_lossy())]);
+        let mut arg = OsString::from("deno:");
+        arg.push(d.as_os_str());
+        a.extend(["--js-runtimes".into(), arg]);
     }
     a.extend([
         "--encoding".into(), "utf-8".into(),
@@ -188,9 +294,15 @@ pub fn arguments(req: &Request) -> Vec<String> {
         "--progress-template".into(),
         "postprocess:POST|%(progress.status)s|%(progress.postprocessor)s".into(),
         "--".into(),
-        req.url.to_string(),
+        req.url.into(),
     ]);
     a
+}
+
+/// String representation of `arguments_os` for inspection/tests.
+#[allow(dead_code)]
+pub fn arguments(req: &Request) -> Vec<String> {
+    arguments_os(req).into_iter().map(|s| s.to_string_lossy().into_owned()).collect()
 }
 
 fn num(s: &str) -> Option<f64> {
@@ -204,11 +316,57 @@ fn json_text(s: &str) -> String {
     serde_json::from_str::<String>(s).unwrap_or_else(|_| s.to_string())
 }
 
-/// True when `file` sits inside `dir` (lexically, no `..`), so the app never
-/// touches a path the engine output could point elsewhere (e.g. `\\server\share`).
+/// True when `file` sits inside `dir` (rejecting `..` and resolving symlinks when possible).
 fn inside(file: &Path, dir: &Path) -> bool {
     use std::path::Component;
-    !file.components().any(|c| matches!(c, Component::ParentDir)) && file.starts_with(dir)
+    if file.components().any(|c| matches!(c, Component::ParentDir))
+        || dir.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let strip_verbatim = |p: &Path| -> PathBuf {
+        let s = p.to_string_lossy();
+        if s.get(..8).is_some_and(|pre| pre.eq_ignore_ascii_case(r"\\?\UNC\")) {
+            PathBuf::from(format!(r"\\{}", &s[8..]))
+        } else if s.get(..4).is_some_and(|pre| pre.eq_ignore_ascii_case(r"\\?\")) {
+            PathBuf::from(&s[4..])
+        } else {
+            p.to_path_buf()
+        }
+    };
+    let lexical = |p: &Path| -> PathBuf {
+        let stripped = strip_verbatim(p);
+        let mut out = PathBuf::new();
+        for comp in stripped.components() {
+            if !matches!(comp, Component::CurDir) {
+                out.push(comp.as_os_str());
+            }
+        }
+        out
+    };
+    let resolve = |p: &Path| -> PathBuf {
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            return strip_verbatim(&canon);
+        }
+        let mut ancestor = p.parent();
+        while let Some(anc) = ancestor {
+            if !anc.as_os_str().is_empty() {
+                if let Ok(canon) = std::fs::canonicalize(anc) {
+                    let base = strip_verbatim(&canon);
+                    if let Ok(suffix) = p.strip_prefix(anc) {
+                        return lexical(&base.join(suffix));
+                    }
+                    if let Some(name) = p.file_name() {
+                        return lexical(&base.join(name));
+                    }
+                    break;
+                }
+            }
+            ancestor = anc.parent();
+        }
+        lexical(p)
+    };
+    resolve(file).starts_with(resolve(dir))
 }
 
 /// Turns one line yt-dlp printed into an update.
@@ -240,48 +398,113 @@ pub fn parse_line(line: &str) -> Option<Update> {
     (!t.is_empty()).then(|| Update::Log(t.to_string()))
 }
 
-/// Runs one download to the end. Calls `on_update` for every line; returns Err with the
-/// engine's own error message when it fails.
-pub fn run(req: &Request, mut on_update: impl FnMut(Update)) -> Result<(), String> {
-    let mut child = base_command(req.ytdlp)
-        .args(arguments(req))
+fn read_capped(r: &mut impl Read, limit: usize) -> String {
+    let mut ring = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                ring.extend_from_slice(&chunk[..n]);
+                if ring.len() > limit {
+                    let excess = ring.len() - limit;
+                    ring.drain(..excess);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&ring).into_owned()
+}
+
+fn stream_lines(mut r: impl Read, tx: mpsc::Sender<String>) {
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 4096];
+    let flush = |buf: &mut Vec<u8>| -> bool {
+        if buf.is_empty() {
+            return true;
+        }
+        let line = String::from_utf8_lossy(buf).into_owned();
+        buf.clear();
+        tx.send(line).is_ok()
+    };
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) | Err(_) => {
+                let _ = flush(&mut buf);
+                break;
+            }
+            Ok(n) => {
+                for &b in &chunk[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        if !flush(&mut buf) {
+                            return;
+                        }
+                    } else if buf.len() < MAX_LINE_BYTES {
+                        buf.push(b);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs one download to the end, or aborts cleanly if `cancel` turns true.
+pub fn run_with_cancel(req: &Request, cancel: Option<&AtomicBool>, mut on_update: impl FnMut(Update)) -> Result<(), String> {
+    let child = base_command(req.ytdlp)
+        .args(arguments_os(req))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("No se pudo iniciar yt-dlp: {e}"))?;
 
-    let mut stderr = child.stderr.take().expect("stderr");
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    let mut guard = ChildGuard(Some(child));
+    let mut stderr = guard.0.as_mut().and_then(|c| c.stderr.take()).expect("stderr");
+    let stdout = guard.0.as_mut().and_then(|c| c.stdout.take()).expect("stdout");
 
-    let stdout = child.stdout.take().expect("stdout");
-    let mut reader = BufReader::new(stdout);
-    let mut buf = Vec::new();
+    let err_thread = std::thread::spawn(move || read_capped(&mut stderr, MAX_STDERR_BYTES));
+    let (tx, rx) = mpsc::channel::<String>();
+    let out_thread = std::thread::spawn(move || stream_lines(stdout, tx));
+
     loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let line = String::from_utf8_lossy(&buf);
-                match parse_line(&line) {
-                    Some(Update::File(p)) if !inside(&p, req.out_dir) => {}
-                    Some(u) => on_update(u),
-                    None => {}
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            drop(guard);
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            return Err("Descarga cancelada.".into());
+        }
+        match rx.recv_timeout(Duration::from_millis(80)) {
+            Ok(line) => match parse_line(&line) {
+                Some(Update::File(p)) if !inside(&p, req.out_dir) => {
+                    on_update(Update::Log(format!("Archivo ignorado fuera de la carpeta de salida: {}", p.display())));
                 }
-            }
+                Some(Update::File(p)) if !p.is_file() => {
+                    on_update(Update::Log(format!("Archivo reportado no existe: {}", p.display())));
+                }
+                Some(u) => on_update(u),
+                None => {}
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+
+    let mut child = guard.take().expect("child");
     let status = child.wait().map_err(|e| e.to_string())?;
+    let _ = out_thread.join();
     let err_text = err_thread.join().unwrap_or_default();
     if status.success() {
         Ok(())
     } else {
         Err(friendly_error(&err_text, status.code()))
     }
+}
+
+/// Runs one download to the end. Calls `on_update` for every line; returns Err with the
+/// engine's own error message when it fails.
+#[allow(dead_code)]
+pub fn run(req: &Request, on_update: impl FnMut(Update)) -> Result<(), String> {
+    run_with_cancel(req, None, on_update)
 }
 
 /// Picks the engine's last ERROR line and explains the common ones in plain words.
@@ -298,8 +521,18 @@ pub fn friendly_error(stderr: &str, code: Option<i32>) -> String {
         "Falta ffmpeg: ponlo en la misma carpeta que yt-dlp."
     } else if low.contains("private video") || low.contains("video unavailable") {
         "El video no está disponible o es privado."
-    } else if low.contains("sign in to confirm") {
-        "YouTube pide iniciar sesión para este video."
+    } else if low.contains("sign in to confirm") || low.contains("cookies") || low.contains("confirm your age") {
+        "YouTube pide iniciar sesión o verificar edad para este video."
+    } else if low.contains("http error 429") || low.contains("too many requests") {
+        "YouTube limitó temporalmente las peticiones (error 429). Intenta más tarde."
+    } else if low.contains("http error 403") || low.contains("forbidden") {
+        "YouTube rechazó la descarga (403). Actualiza yt-dlp e intenta de nuevo."
+    } else if low.contains("requested format is not available") {
+        "No se encontró un formato de audio compatible para este video."
+    } else if low.contains("no space left") || low.contains("not enough space") {
+        "No hay suficiente espacio en disco."
+    } else if low.contains("permission denied") || low.contains("access is denied") {
+        "Permiso denegado al escribir en la carpeta de música."
     } else if low.contains("unsupported url") || low.contains("is not a valid url") {
         "El enlace no es válido."
     } else if low.contains("unable to download") || low.contains("getaddrinfo") || low.contains("timed out") {
@@ -390,6 +623,21 @@ mod tests {
         if cwd != exe_dir && !std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|p| p == cwd) {
             assert!(!dirs.contains(&cwd));
         }
+    }
+
+    #[test]
+    fn friendly_error_covers_common_cases() {
+        assert!(friendly_error("ERROR: HTTP Error 403: Forbidden", Some(1)).contains("403"));
+        assert!(friendly_error("ERROR: HTTP Error 429: Too Many Requests", Some(1)).contains("429"));
+        assert!(friendly_error("ERROR: [Errno 28] No space left on device", Some(1)).contains("espacio"));
+        assert!(friendly_error("ERROR: Sign in to confirm your age", Some(1)).contains("edad"));
+        assert!(friendly_error("", Some(2)).contains("código 2"));
+    }
+
+    #[test]
+    fn parse_line_handles_edge_cases() {
+        assert!(matches!(parse_line("POST|finished|"), Some(Update::Converting(s)) if s.is_empty()));
+        assert!(matches!(parse_line("PROG|NA|100|NA|NA|NA"), Some(Update::Progress { fraction: None, .. })));
     }
 }
 
